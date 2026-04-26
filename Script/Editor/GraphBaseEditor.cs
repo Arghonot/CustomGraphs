@@ -58,19 +58,32 @@ namespace CustomGraph
             base.OnCreate();
             GraphBase graph = target as GraphBase;
             NodeEditorWindow.current.graphEditor = this;
-            var  blackboard = graph.CreateBlackboard();
-            blackboard.name = "Blackboard";
-            var root = graph.CreateRoot();
-            root.name = "Root";
-            RegisterUndoAndSave(blackboard, graph);
-            RegisterUndoAndSave(root, graph);
+
+            if (graph.blackboard == null)
+            {
+                var blackboard = graph.CreateBlackboard();
+                blackboard.name = "Blackboard";
+                RegisterUndoAndSave(blackboard, graph);
+            }
+
+            if (graph.rootNode == null)
+            {
+                var root = graph.CreateRoot();
+                root.name = "Root";
+                RegisterUndoAndSave(root, graph);
+            }
+
             if (NodeEditorPreferences.GetSettings().autoSave) AssetDatabase.SaveAssets();
         }
         
         private void RegisterUndoAndSave(Node node, UnityEngine.Object graphAsset)
         {
             Undo.RegisterCreatedObjectUndo(node, "Create Node");
-            if (!string.IsNullOrEmpty(AssetDatabase.GetAssetPath(graphAsset))) AssetDatabase.AddObjectToAsset(node, graphAsset);
+            if (!string.IsNullOrEmpty(AssetDatabase.GetAssetPath(graphAsset)) &&
+                string.IsNullOrEmpty(AssetDatabase.GetAssetPath(node)))
+            {
+                AssetDatabase.AddObjectToAsset(node, graphAsset);
+            }
         }
     }
 }
