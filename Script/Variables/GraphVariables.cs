@@ -8,8 +8,20 @@ using UnityEngine;
 
 namespace CustomGraph
 {
-    // NOTE: This class is functional but in early-stage design. 
+    // NOTE: This class is functional but in early-stage design.
     // It will be progressively refactored post-release (V2+) for performance, clarity, and encapsulation.
+    //
+    // Integrity contract (GH-VAR-001):
+    // - The typed serialized lists below are the authority. The three GUID dictionaries are transient
+    //   indexes rebuilt from them and published only once fully built.
+    // - GUID lookups are exact. Strict lookups throw (ArgumentNullException for a null GUID,
+    //   KeyNotFoundException for an unknown GUID) and never fall back to another variable.
+    //   The Try* methods return false instead.
+    // - Every mutation validates its GUIDs, destination key, type, wrapper and value first and only
+    //   then updates the lists and the indexes together. A rejected operation leaves the store unchanged.
+    // - Malformed serialized entries (null entries, missing or duplicate GUIDs, incompatible wrappers)
+    //   are kept untouched in the serialized lists, left out of the indexes and reported through
+    //   IntegrityIssues.
     [Serializable]
     public partial class GraphVariables : ISerializationCallbackReceiver, IEnumerable
     {
@@ -34,8 +46,6 @@ namespace CustomGraph
         [HideInInspector] public Dictionary<string, string> GuidToNames;
         [HideInInspector] public Dictionary<string, Type> GuidToType;
         [HideInInspector] public Dictionary<string, VariableStorageRoot> GuidToStorage;
-        private static Dictionary<Type, Type> StorageTypesPerRealType;
-        private Dictionary<Type, IList> ListPerRealType;
         [HideInInspector]
         public Dictionary<string, string> PublicGUIDsToNames
         {
@@ -57,11 +67,173 @@ namespace CustomGraph
 
         public event Action<string> OnDataAddedOrRemoved;
 
+        [NonSerialized] private List<string> _integrityIssues = new List<string>();
+
+        #region Type registry
+
+        // Describes one supported variable type: the stored value type, its wrapper type and the
+        // serialized list field holding the wrappers.
+        private sealed class StorageDescriptor
+        {
+            public readonly Type ValueType;
+            public readonly Type WrapperType;
+            public readonly FieldInfo ListField;
+
+            public StorageDescriptor(Type valueType, Type wrapperType, FieldInfo listField)
+            {
+                ValueType = valueType;
+                WrapperType = wrapperType;
+                ListField = listField;
+            }
+        }
+
+        private static readonly object RegistryLock = new object();
+        private static volatile StorageDescriptor[] s_descriptors;
+        private static Dictionary<Type, StorageDescriptor> s_descriptorByValueType;
+        private static string[] s_registryIssues = new string[0];
+
+        private static StorageDescriptor[] Descriptors
+        {
+            get
+            {
+                EnsureRegistry();
+                return s_descriptors;
+            }
+        }
+
+        // Discovers the wrapper types once, validates them and publishes an immutable registry.
+        // Wrappers without a StorableType attribute, with a value type that differs from their
+        // VariableStorage<T> argument, without a matching serialized list, or registering a value
+        // type twice are left out and reported once.
+        private static void EnsureRegistry()
+        {
+            if (s_descriptors != null) return;
+
+            lock (RegistryLock)
+            {
+                if (s_descriptors != null) return;
+
+                var descriptors = new List<StorageDescriptor>();
+                var byValueType = new Dictionary<Type, StorageDescriptor>();
+                var issues = new List<string>();
+                FieldInfo[] fields = typeof(GraphVariables).GetFields(BindingFlags.Instance | BindingFlags.Public);
+
+                foreach (Type wrapperType in GetAllStorableTypes())
+                {
+                    if (wrapperType.IsAbstract || wrapperType.ContainsGenericParameters) continue;
+
+                    StorableType attribute = (StorableType)Attribute.GetCustomAttribute(wrapperType, typeof(StorableType));
+                    if (attribute == null || attribute.ReferenceType == null)
+                    {
+                        issues.Add($"Wrapper type '{wrapperType.FullName}' has no StorableType attribute and is not supported.");
+                        continue;
+                    }
+
+                    Type valueType = attribute.ReferenceType;
+                    Type wrappedType = GetWrapperValueType(wrapperType);
+                    if (wrappedType != valueType)
+                    {
+                        issues.Add($"Wrapper type '{wrapperType.FullName}' declares StorableType({valueType.FullName}) but stores '{(wrappedType == null ? "nothing" : wrappedType.FullName)}'; it is not supported.");
+                        continue;
+                    }
+
+                    Type listType = typeof(List<>).MakeGenericType(wrapperType);
+                    FieldInfo listField = fields.FirstOrDefault(f => f.FieldType == listType);
+                    if (listField == null)
+                    {
+                        issues.Add($"Wrapper type '{wrapperType.FullName}' has no serialized List<{wrapperType.Name}> field in GraphVariables; it is not supported.");
+                        continue;
+                    }
+
+                    if (byValueType.ContainsKey(valueType))
+                    {
+                        issues.Add($"Wrapper type '{wrapperType.FullName}' registers '{valueType.FullName}' which is already stored by '{byValueType[valueType].WrapperType.FullName}'; it is ignored.");
+                        continue;
+                    }
+
+                    var descriptor = new StorageDescriptor(valueType, wrapperType, listField);
+                    descriptors.Add(descriptor);
+                    byValueType.Add(valueType, descriptor);
+                }
+
+                s_descriptorByValueType = byValueType;
+                s_registryIssues = issues.ToArray();
+                s_descriptors = descriptors.ToArray();
+
+                foreach (var issue in issues)
+                {
+                    Debug.LogWarning("[GraphHelpers] GraphVariables type registry: " + issue);
+                }
+            }
+        }
+
+        private static Type GetWrapperValueType(Type wrapperType)
+        {
+            for (Type current = wrapperType; current != null; current = current.BaseType)
+            {
+                if (current.IsGenericType && current.GetGenericTypeDefinition() == typeof(VariableStorage<>))
+                {
+                    return current.GetGenericArguments()[0];
+                }
+            }
+
+            return null;
+        }
+
+        private static bool TryGetDescriptor(Type valueType, out StorageDescriptor descriptor)
+        {
+            descriptor = null;
+            if (valueType == null) return false;
+            EnsureRegistry();
+            return s_descriptorByValueType.TryGetValue(valueType, out descriptor);
+        }
+
+        /// <summary>True when values of <paramref name="valueType"/> can be stored.</summary>
+        public static bool IsSupportedType(Type valueType)
+        {
+            return TryGetDescriptor(valueType, out _);
+        }
+
+        /// <summary>Supported value types, in storage enumeration order.</summary>
+        public static Type[] GetSupportedTypes()
+        {
+            return Descriptors.Select(x => x.ValueType).ToArray();
+        }
+
+        /// <summary>Problems found while discovering wrapper types (normally empty).</summary>
+        public static IReadOnlyList<string> RegistryIssues
+        {
+            get
+            {
+                EnsureRegistry();
+                return s_registryIssues;
+            }
+        }
+
+        private IList GetList(StorageDescriptor descriptor)
+        {
+            return (IList)descriptor.ListField.GetValue(this);
+        }
+
+        private IList GetOrCreateList(StorageDescriptor descriptor)
+        {
+            IList list = GetList(descriptor);
+
+            if (list == null)
+            {
+                list = (IList)Activator.CreateInstance(descriptor.ListField.FieldType);
+                descriptor.ListField.SetValue(this, list);
+            }
+
+            return list;
+        }
+
+        #endregion
+
         #region Inner storage management
 
         public GraphVariables()
         {
-            FillSelfStorageMetadatas();
             ReinitObjectDictionnary();
         }
 
@@ -72,24 +244,106 @@ namespace CustomGraph
             ReinitObjectDictionnary();
         }
 
+        /// <summary>Rebuilds the GUID indexes from the serialized lists.</summary>
+        public void RebuildIndexes()
+        {
+            ReinitObjectDictionnary();
+        }
+
+        // Builds the three indexes in local dictionaries and publishes them together. The serialized
+        // lists are never modified here, so invalid entries keep their identity and data.
+        // No Unity API is used: this runs from OnAfterDeserialize, possibly off the main thread.
         [ContextMenu("ReinitObjectDictionnary")]
         private void ReinitObjectDictionnary()
         {
-            GuidToNames = new Dictionary<string, string>();
-            GuidToType = new Dictionary<string, Type>();
-            GuidToStorage = new Dictionary<string, VariableStorageRoot>();
+            var names = new Dictionary<string, string>();
+            var types = new Dictionary<string, Type>();
+            var storages = new Dictionary<string, VariableStorageRoot>();
+            var locations = new Dictionary<string, string>();
+            var issues = new List<string>();
 
-            FillSelfStorageMetadatas();
-
-            foreach (var list in ListPerRealType)
+            foreach (var descriptor in Descriptors)
             {
-                foreach (var item in list.Value)
+                string fieldName = descriptor.ListField.Name;
+                IList list = GetList(descriptor);
+
+                if (list == null)
                 {
-                    GuidToStorage.Add(((VariableStorageRoot)item).GUID, (VariableStorageRoot)item);
-                    GuidToNames.Add(((VariableStorageRoot)item).GUID, ((VariableStorageRoot)item).Name);
-                    GuidToType.Add(((VariableStorageRoot)item).GUID, GetVariableTypeInContainer((VariableStorageRoot)item));
+                    issues.Add($"{Describe()}: serialized list '{fieldName}' is null; it is treated as empty.");
+                    continue;
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string location = $"{fieldName}[{i}]";
+                    VariableStorageRoot entry = list[i] as VariableStorageRoot;
+
+                    if (entry == null)
+                    {
+                        issues.Add($"{Describe()}: entry {location} is null; it is ignored.");
+                        continue;
+                    }
+
+                    Type declaredType = TryGetDeclaredValueType(entry);
+                    if (!descriptor.WrapperType.IsInstanceOfType(entry) || declaredType != descriptor.ValueType)
+                    {
+                        issues.Add($"{Describe()}: entry {location} (GUID '{entry.GUID}', name '{entry.Name}') is a '{entry.GetType().FullName}' storing '{(declaredType == null ? "unknown" : declaredType.FullName)}', incompatible with list '{fieldName}' of {descriptor.ValueType.FullName}; it is not indexed.");
+                        continue;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(entry.GUID))
+                    {
+                        issues.Add($"{Describe()}: entry {location} (name '{entry.Name}') has no GUID; it is kept but not indexed.");
+                        continue;
+                    }
+
+                    if (storages.ContainsKey(entry.GUID))
+                    {
+                        issues.Add($"{Describe()}: entry {location} (name '{entry.Name}') duplicates GUID '{entry.GUID}' already used by {locations[entry.GUID]} (name '{storages[entry.GUID].Name}'); the duplicate is kept but not indexed.");
+                        continue;
+                    }
+
+                    storages.Add(entry.GUID, entry);
+                    names.Add(entry.GUID, entry.Name);
+                    types.Add(entry.GUID, descriptor.ValueType);
+                    locations.Add(entry.GUID, location);
                 }
             }
+
+            GuidToStorage = storages;
+            GuidToNames = names;
+            GuidToType = types;
+            _integrityIssues = issues;
+        }
+
+        /// <summary>Problems found by the last index rebuild. The offending entries are kept in the lists but not indexed.</summary>
+        public IReadOnlyList<string> IntegrityIssues
+        {
+            get
+            {
+                if (_integrityIssues == null) _integrityIssues = new List<string>();
+                return _integrityIssues;
+            }
+        }
+
+        public bool HasIntegrityIssues => _integrityIssues != null && _integrityIssues.Count > 0;
+
+        /// <summary>Logs the integrity issues of this store with the owning asset as context. Returns the number of issues.</summary>
+        public int ReportIntegrityIssues(UnityEngine.Object context, string owner)
+        {
+            if (!HasIntegrityIssues) return 0;
+
+            foreach (var issue in _integrityIssues)
+            {
+                Debug.LogWarning($"[GraphHelpers] {owner}: {issue}", context);
+            }
+
+            return _integrityIssues.Count;
+        }
+
+        private string Describe()
+        {
+            return $"GraphVariables '{GUID}'";
         }
 
         #endregion
@@ -121,7 +375,15 @@ namespace CustomGraph
 
         public string GetName(string guid)
         {
+            ResolveEntry(guid, nameof(GetName));
             return GuidToNames[guid];
+        }
+
+        public bool TryGetName(string guid, out string name)
+        {
+            name = null;
+            if (!TryGetContainerInstance(guid, out _)) return false;
+            return GuidToNames.TryGetValue(guid, out name);
         }
 
         public string[] GetAllNames()
@@ -129,14 +391,41 @@ namespace CustomGraph
             return GuidToNames.Select(x => x.Value).ToArray();
         }
 
+        // Names in the order of the requested GUIDs so callers can pair them by position.
+        // Unknown and null GUIDs are omitted.
         public string[] GetNames(string[] guids)
         {
-            return GuidToNames.Where(x => guids.Contains(x.Key)).Select(x => x.Value).ToArray();
+            if (guids == null) return new string[0];
+
+            var names = new List<string>(guids.Length);
+            foreach (var guid in guids)
+            {
+                if (guid != null && GuidToNames.TryGetValue(guid, out string name))
+                {
+                    names.Add(name);
+                }
+            }
+
+            return names.ToArray();
         }
 
+        // GUIDs of the indexed variables of the given value type, in serialized list order.
+        // Unsupported types have no variables.
         public string[] GetGUIDsForType(Type type)
         {
-            return (GetListOfContainer(GetContainerContaningType(type)).Cast<VariableStorageRoot>()).Select(x => (x).GUID).ToArray();
+            if (!TryGetDescriptor(type, out StorageDescriptor descriptor)) return new string[0];
+
+            IList list = GetList(descriptor);
+            if (list == null) return new string[0];
+
+            var guids = new List<string>(list.Count);
+            foreach (var item in list)
+            {
+                VariableStorageRoot entry = item as VariableStorageRoot;
+                if (IsIndexed(entry)) guids.Add(entry.GUID);
+            }
+
+            return guids.ToArray();
         }
 
         // TODO store this in a static list on GraphVariableStorage's constructor
@@ -151,161 +440,304 @@ namespace CustomGraph
 
         public void Remove(string Guid)
         {
-            IList container = GetListOfContainer(GetContainerType(Guid));
+            VariableStorageRoot entry = ResolveEntry(Guid, nameof(Remove));
+            StorageDescriptor descriptor = ResolveIndexedDescriptor(Guid, nameof(Remove));
+            IList list = GetList(descriptor);
 
-            foreach (var item in container)
+            if (IndexOfReference(list, entry) < 0)
             {
-                if (((VariableStorageRoot)item).GUID == Guid)
-                {
-                    ((VariableStorageRoot)item).OnDestroy();
-                    container.Remove(item);
-                    break;
-                }
+                throw new InvalidOperationException($"Remove: variable '{Guid}' is indexed but missing from list '{descriptor.ListField.Name}' in {Describe()}. Nothing was removed; rebuild the indexes.");
             }
 
+            // Wrapper subscribers are told before the removal, while the variable is still readable.
+            entry.OnDestroy();
+
+            int index = IndexOfReference(list, entry);
+            if (index < 0)
+            {
+                throw new InvalidOperationException($"Remove: variable '{Guid}' was removed from list '{descriptor.ListField.Name}' by an OnRemoveInstance subscriber in {Describe()}.");
+            }
+
+            list.RemoveAt(index);
+            GuidToStorage.Remove(Guid);
             GuidToNames.Remove(Guid);
             GuidToType.Remove(Guid);
-            GuidToStorage.Remove(Guid);
+
             OnDataAddedOrRemoved?.Invoke(Guid);
         }
 
         public void Flush()
         {
-            IEnumerable<object> correspondingArrayRow =
-                GetAllListOfContainers();
-
-            foreach (var item in correspondingArrayRow)
+            foreach (var descriptor in Descriptors)
             {
-                if (item != null)
-                {
-                    ((IList)item).Clear();
-                }
+                GetList(descriptor)?.Clear();
             }
 
             GuidToNames.Clear();
             GuidToType.Clear();
             GuidToStorage.Clear();
+            _integrityIssues = new List<string>();
         }
 
         #endregion
 
         #region Add
 
+        // Copies a single variable (name and value, following SetAsCopy's existing copy policy) into
+        // this store under a new GUID, or under optionalGUID when given, and indexes it completely.
         public string CreateCopy(object variableInstanceToCopy, string optionalGUID = "")
         {
-            List<Type> containerType = new List<Type>();
-            // get the field that contains val and add a copy with activator
-            var typesThatCanStoreVariable = GetAllStorableTypes();
-
-            Type valAttribute = ((StorableType)Attribute.GetCustomAttribute(variableInstanceToCopy.GetType(),typeof(StorableType))).ReferenceType;
-            typesThatCanStoreVariable.ForEach(x =>
+            if (variableInstanceToCopy == null)
             {
-                if (((StorableType)Attribute.GetCustomAttribute(x, typeof(StorableType))).ReferenceType == valAttribute) containerType.Add(x);
-            });
+                throw new ArgumentNullException(nameof(variableInstanceToCopy), $"CreateCopy: no variable to copy into {Describe()}.");
+            }
 
-            IList correspondingArrayRow = (IList)this.GetType().GetFields().
-                Select(x => x.GetValue(this)).
-                Where(x => x.ToString().Contains(containerType[0].ToString())).
-                First();
-
-            Type variableContainerType = variableInstanceToCopy.GetType();
-            object newVariableContainerInstance = (Activator.CreateInstance(variableInstanceToCopy.GetType()));
-
-            MethodInfo initializationMethod = variableContainerType.GetMethod("SetAsCopy");
-            object variableContainer = initializationMethod.Invoke(newVariableContainerInstance, new object[]
+            if (optionalGUID == null)
             {
-            variableInstanceToCopy
-            });
-            correspondingArrayRow.Add(variableContainer);
+                throw new ArgumentNullException(nameof(optionalGUID), $"CreateCopy: the target GUID is null in {Describe()}; pass \"\" to generate one.");
+            }
 
-            VariableStorageRoot variableContainerAsGenericType = (VariableStorageRoot)variableContainer;
+            VariableStorageRoot source = variableInstanceToCopy as VariableStorageRoot;
+            if (source == null)
+            {
+                throw new ArgumentException($"CreateCopy: '{variableInstanceToCopy.GetType().FullName}' is not a variable wrapper.", nameof(variableInstanceToCopy));
+            }
+
+            Type valueType = TryGetDeclaredValueType(source);
+            StorageDescriptor descriptor = RequireDescriptor(valueType, nameof(CreateCopy));
+            RequireCompatibleWrapper(descriptor, source, nameof(CreateCopy));
 
             if (optionalGUID != "")
             {
-                variableContainerAsGenericType.setGuid(optionalGUID);
+                RequireNewGuid(optionalGUID, nameof(CreateCopy));
             }
 
-            GuidToNames.Add(variableContainerAsGenericType.GUID, variableContainerAsGenericType.Name);
-            GuidToType.Add(variableContainerAsGenericType.GUID, GetVariableTypeInContainer(variableContainerAsGenericType));
+            Type variableContainerType = source.GetType();
+            object newVariableContainerInstance = Activator.CreateInstance(variableContainerType);
+            MethodInfo initializationMethod = variableContainerType.GetMethod("SetAsCopy");
+            VariableStorageRoot copy = (VariableStorageRoot)initializationMethod.Invoke(newVariableContainerInstance, new object[]
+            {
+                source
+            });
 
-            OnDataAddedOrRemoved?.Invoke(variableContainerAsGenericType.GUID);
-            return variableContainerAsGenericType.GUID;
+            if (optionalGUID != "")
+            {
+                // The copy is a fresh instance without subscribers: no GUID notification is due.
+                copy.GUID = optionalGUID;
+            }
+            else
+            {
+                RequireNewGuid(copy.GUID, nameof(CreateCopy));
+            }
+
+            InsertEntry(descriptor, copy);
+
+            OnDataAddedOrRemoved?.Invoke(copy.GUID);
+            return copy.GUID;
         }
 
         public string Add(VariableStorageRoot newVal, Type type)
         {
-            var vals = FindCorrespondingList(type);
+            StorageDescriptor descriptor = RequireDescriptor(type, nameof(Add));
 
-            vals.Add(newVal);
-            GuidToNames.Add(newVal.GUID, newVal.Name);
-            GuidToType.Add(newVal.GUID, GetVariableTypeInContainer(newVal));
-            GuidToStorage.Add(newVal.GUID, newVal);
+            if (newVal == null)
+            {
+                throw new ArgumentNullException(nameof(newVal), $"Add: no variable wrapper given for {type.FullName} in {Describe()}.");
+            }
+
+            RequireCompatibleWrapper(descriptor, newVal, nameof(Add));
+            RequireNewGuid(newVal.GUID, nameof(Add));
+
+            if (GuidToStorage.Values.Any(x => ReferenceEquals(x, newVal)))
+            {
+                throw new ArgumentException($"Add: this wrapper instance is already stored in {Describe()}.", nameof(newVal));
+            }
+
+            InsertEntry(descriptor, newVal);
             OnDataAddedOrRemoved?.Invoke(newVal.GUID);
 
             return newVal.GUID;
         }
 
+        // An empty guid ("") generates a new GUID.
         public string Add(Type typeToAdd, string Name = "", string guid = "")
         {
-#if UNITY_EDITOR
-            if (ListPerRealType == null || StorageTypesPerRealType == null)
+            StorageDescriptor descriptor = RequireDescriptor(typeToAdd, nameof(Add));
+
+            if (guid == null)
             {
-                FillSelfStorageMetadatas();
+                throw new ArgumentNullException(nameof(guid), $"Add: the GUID is null in {Describe()}; pass \"\" to generate one.");
             }
 
-            if (ListPerRealType.Where(x => x.Value == null).Count() >= 0)
+            if (guid != "")
             {
-                FillSelfStorageMetadatas();
+                RequireNewGuid(guid, nameof(Add));
             }
-#endif
 
-            List<Type> types = new List<Type>();
-            IList listContainingType = ListPerRealType[typeToAdd];
-            VariableStorageRoot newVariableStorage = (VariableStorageRoot)Activator.CreateInstance(StorageTypesPerRealType[typeToAdd]);
-
-            listContainingType.Add(newVariableStorage);
+            VariableStorageRoot newVariableStorage = (VariableStorageRoot)Activator.CreateInstance(descriptor.WrapperType);
             newVariableStorage.Name = Name;
 
             if (guid != "")
             {
                 newVariableStorage.GUID = guid;
             }
+            else
+            {
+                RequireNewGuid(newVariableStorage.GUID, nameof(Add));
+            }
 
-            GuidToStorage.Add(newVariableStorage.GUID, newVariableStorage);
-            GuidToNames.Add(newVariableStorage.GUID, newVariableStorage.Name);
-            GuidToType.Add(newVariableStorage.GUID, GetVariableTypeInContainer(newVariableStorage));
+            InsertEntry(descriptor, newVariableStorage);
 
             return newVariableStorage.GUID;
         }
 
-        private IList FindCorrespondingList(Type type)
+        // Commit step shared by every insertion. All inputs are validated by the caller, so none of
+        // these calls can fail and the lists and indexes are updated together.
+        private void InsertEntry(StorageDescriptor descriptor, VariableStorageRoot entry)
         {
-            var ilists = this.GetType().GetFields().Where(x => x.FieldType.IsGenericType && x.FieldType.GetGenericTypeDefinition() == typeof(List<>));
+            IList list = GetOrCreateList(descriptor);
 
-            foreach (var ilist in ilists)
+            list.Add(entry);
+            GuidToStorage.Add(entry.GUID, entry);
+            GuidToNames.Add(entry.GUID, entry.Name);
+            GuidToType.Add(entry.GUID, descriptor.ValueType);
+        }
+
+        #endregion
+
+        #region Validation
+
+        private VariableStorageRoot ResolveEntry(string guid, string operation)
+        {
+            if (guid == null)
             {
-                var listInnerType = (ilist.GetValue(this)).GetType().GenericTypeArguments[0];
-
-                if (listInnerType == StorageTypesPerRealType[type])
-                {
-                    return (IList)ilist.GetValue(this);
-                }
+                throw new ArgumentNullException(nameof(guid), $"{operation}: the variable GUID is null in {Describe()}.");
             }
 
-            return null;
+            if (GuidToStorage.TryGetValue(guid, out VariableStorageRoot entry) && entry != null)
+            {
+                return entry;
+            }
+
+            throw new KeyNotFoundException($"{operation}: no variable with GUID '{guid}' in {Describe()} ({GuidToStorage.Count} variables).");
+        }
+
+        private StorageDescriptor ResolveIndexedDescriptor(string guid, string operation)
+        {
+            if (GuidToType.TryGetValue(guid, out Type valueType) && TryGetDescriptor(valueType, out StorageDescriptor descriptor))
+            {
+                return descriptor;
+            }
+
+            throw new InvalidOperationException($"{operation}: variable '{guid}' has no valid type index in {Describe()}. Nothing was changed; rebuild the indexes.");
+        }
+
+        private StorageDescriptor RequireDescriptor(Type valueType, string operation)
+        {
+            if (valueType == null)
+            {
+                throw new ArgumentNullException("type", $"{operation}: the variable type is null in {Describe()}.");
+            }
+
+            if (!TryGetDescriptor(valueType, out StorageDescriptor descriptor))
+            {
+                throw new ArgumentException($"{operation}: '{valueType.FullName}' is not a supported variable type. Supported types: {string.Join(", ", GetSupportedTypes().Select(x => x.Name))}.", "type");
+            }
+
+            return descriptor;
+        }
+
+        private void RequireCompatibleWrapper(StorageDescriptor descriptor, VariableStorageRoot wrapper, string operation)
+        {
+            Type declaredType = TryGetDeclaredValueType(wrapper);
+
+            if (!descriptor.WrapperType.IsInstanceOfType(wrapper) || declaredType != descriptor.ValueType)
+            {
+                throw new ArgumentException($"{operation}: wrapper '{wrapper.GetType().FullName}' (GUID '{wrapper.GUID}', name '{wrapper.Name}') cannot be stored as {descriptor.ValueType.FullName}; expected '{descriptor.WrapperType.FullName}'.");
+            }
+        }
+
+        private void RequireNewGuid(string guid, string operation)
+        {
+            if (guid == null)
+            {
+                throw new ArgumentNullException(nameof(guid), $"{operation}: the variable GUID is null in {Describe()}.");
+            }
+
+            if (string.IsNullOrWhiteSpace(guid))
+            {
+                throw new ArgumentException($"{operation}: the variable GUID '{guid}' is empty in {Describe()}.", nameof(guid));
+            }
+
+            if (GuidToStorage.ContainsKey(guid) || GuidToNames.ContainsKey(guid) || GuidToType.ContainsKey(guid))
+            {
+                throw new ArgumentException($"{operation}: a variable with GUID '{guid}' already exists in {Describe()}.", nameof(guid));
+            }
+        }
+
+        private static void RequireAssignableValue(Type valueType, object value, string variable, string operation)
+        {
+            if (value == null)
+            {
+                if (valueType.IsValueType)
+                {
+                    throw new ArgumentNullException("value", $"{operation}: variable '{variable}' stores {valueType.FullName}, which cannot be null.");
+                }
+
+                return;
+            }
+
+            if (!valueType.IsInstanceOfType(value))
+            {
+                throw new InvalidCastException($"{operation}: variable '{variable}' stores {valueType.FullName}; a {value.GetType().FullName} value cannot be assigned.");
+            }
+        }
+
+        private bool IsIndexed(VariableStorageRoot entry)
+        {
+            return entry != null
+                && entry.GUID != null
+                && GuidToStorage.TryGetValue(entry.GUID, out VariableStorageRoot indexed)
+                && ReferenceEquals(indexed, entry);
+        }
+
+        private static int IndexOfReference(IList list, object item)
+        {
+            if (list == null) return -1;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (ReferenceEquals(list[i], item)) return i;
+            }
+
+            return -1;
+        }
+
+        private static Type TryGetDeclaredValueType(VariableStorageRoot container)
+        {
+            if (container == null) return null;
+
+            StorableType containerMetadata = (StorableType)Attribute.GetCustomAttribute(container.GetType(), typeof(StorableType));
+            return containerMetadata == null ? null : containerMetadata.ReferenceType;
         }
 
         #endregion
 
         #region Getters
 
+        // Indexed variables, grouped by type in serialized list order. Malformed entries that the
+        // rebuild left out of the indexes are skipped.
         public IEnumerator<VariableStorageRoot> GetEnumerator()
         {
-            foreach (var list in ListPerRealType.Values)
+            foreach (var descriptor in Descriptors)
             {
-                foreach (VariableStorageRoot item in list)
+                IList list = GetList(descriptor);
+                if (list == null) continue;
+
+                foreach (var item in list)
                 {
-                    yield return item;
+                    VariableStorageRoot entry = item as VariableStorageRoot;
+                    if (IsIndexed(entry)) yield return entry;
                 }
             }
         }
@@ -317,13 +749,10 @@ namespace CustomGraph
 
         public object TryGet(string name)
         {
-            string guid = string.Empty;
-
             if (!GuidToNames.ContainsValue(name)) return null;
-            guid = GetGUIDFromName(name);
-            if (!GuidToStorage.ContainsKey(guid)) return null;
+            string guid = GetGUIDFromName(name);
 
-            return GuidToStorage[guid].GetValue();
+            return TryGetFromGUID(guid, out object value) ? value : null;
         }
 
         public T Get<T>(string name)
@@ -343,40 +772,69 @@ namespace CustomGraph
 
         public Type GetVariableType(string guid)
         {
+            ResolveEntry(guid, nameof(GetVariableType));
             return GuidToType[guid];
+        }
+
+        public bool TryGetVariableType(string guid, out Type type)
+        {
+            type = null;
+            if (!TryGetContainerInstance(guid, out _)) return false;
+            return GuidToType.TryGetValue(guid, out type);
         }
 
         public int Count()
         {
-            return GuidToNames.Count();
+            return GuidToStorage.Count;
         }
 
         public object GetFromGUID(string Guid)
         {
-            return GuidToStorage[Guid].GetValue();
+            return ResolveEntry(Guid, nameof(GetFromGUID)).GetValue();
+        }
+
+        public bool TryGetFromGUID(string guid, out object value)
+        {
+            value = null;
+            if (!TryGetContainerInstance(guid, out VariableStorageRoot container)) return false;
+
+            value = container.GetValue();
+            return true;
         }
 
         public T GetVariableStorage<T>(string Guid) where T : VariableStorageRoot
         {
-            VariableStorageRoot value = GetContainerInstance(Guid);
+            VariableStorageRoot value = ResolveEntry(Guid, nameof(GetVariableStorage));
 
-            if (value != null)
+            if (value is T typed)
             {
-                return (T)value;
+                return typed;
             }
 
-            return default(T);
+            throw new InvalidCastException($"GetVariableStorage: variable '{Guid}' is a {value.GetType().Name}, not a {typeof(T).Name}.");
+        }
+
+        public bool TryGetVariableStorage<T>(string guid, out T storage) where T : VariableStorageRoot
+        {
+            storage = null;
+            if (!TryGetContainerInstance(guid, out VariableStorageRoot container)) return false;
+
+            storage = container as T;
+            return storage != null;
         }
 
         public VariableStorageRoot getContainerFromListFromID(string guid)
         {
-            IList list = GetListOfContainer(StorageTypesPerRealType[GuidToType[guid]]);
+            ResolveEntry(guid, nameof(getContainerFromListFromID));
+            IList list = GetList(ResolveIndexedDescriptor(guid, nameof(getContainerFromListFromID)));
+
+            if (list == null) return null;
 
             foreach (var item in list)
             {
-                if (((VariableStorageRoot)item).GUID == guid)
+                if (item is VariableStorageRoot entry && entry.GUID == guid)
                 {
-                    return (VariableStorageRoot)item;
+                    return entry;
                 }
             }
 
@@ -385,139 +843,62 @@ namespace CustomGraph
 
         public T GetValue<T>(string guid)
         {
-            return (T)GuidToStorage[guid].GetValue();
+            return (T)ResolveEntry(guid, nameof(GetValue)).GetValue();
         }
 
+        public bool TryGetValue<T>(string guid, out T value)
+        {
+            value = default(T);
+            if (!TryGetContainerInstance(guid, out VariableStorageRoot container)) return false;
+
+            object raw = container.GetValue();
+            if (raw is T typed)
+            {
+                value = typed;
+                return true;
+            }
+
+            return raw == null && !typeof(T).IsValueType;
+        }
+
+        // Strict lookup: never returns another variable. Throws ArgumentNullException for a null
+        // GUID and KeyNotFoundException for an unknown GUID. Use TryGetContainerInstance to probe.
         public VariableStorageRoot GetContainerInstance(string guid)
         {
-            try
-            {
-                return GuidToStorage[guid];
-            }
-            catch (Exception e)
-            {
-                Debug.LogError($"Error getting container instance for GUID !!!{guid}: {e.Message} \n {e.StackTrace}");
-                return GuidToStorage.First().Value;
-            }
+            return ResolveEntry(guid, nameof(GetContainerInstance));
         }
 
-        private Type GetContainerContaningType(Type type)
+        public bool TryGetContainerInstance(string guid, out VariableStorageRoot container)
         {
-            IEnumerable<IList> containers = GetAllListOfContainers();
+            container = null;
+            if (guid == null || GuidToStorage == null) return false;
 
-            foreach (var item in containers)
-            {
-                if (item != null)
-                {
-                    var storedType = item.GetType().GetGenericArguments().Single();
-
-                    if (GetAttributeFromContainerType(storedType) == type)
-                    {
-                        return storedType;
-                    }
-                }
-            }
-
-            return typeof(VariableStorageRoot);
-        }
-
-        private Type GetAttributeFromContainerType(Type containerType)
-        {
-            return ((StorableType)Attribute.GetCustomAttribute(containerType, typeof(StorableType))).ReferenceType;
+            return GuidToStorage.TryGetValue(guid, out container) && container != null;
         }
 
         private IEnumerable<IList> GetAllListOfContainers()
         {
-            return this.GetType().GetFields().Select(x => x.GetValue(this) as IList);
-        }
-
-        private IList GetListOfContainer(Type type)
-        {
-            List<Type> containerType = new List<Type>();
-            // get the field that contains val and add a copy with activator
-            var variableStorageTypes = GetAllStorableTypes();
-
-            Type valAttribute = ((StorableType)Attribute.GetCustomAttribute(type, typeof(StorableType))).ReferenceType;
-            variableStorageTypes.ForEach(x =>
-            {
-                if (((StorableType)Attribute.GetCustomAttribute(x, typeof(StorableType))).ReferenceType == valAttribute) containerType.Add(x);
-            });
-
-            return
-                (IList)this.GetType().
-                GetFields().
-                Select(x => x.GetValue(this)).
-                Where(x => x.ToString().Contains(containerType[0].ToString())).
-                First();
+            return Descriptors.Select(x => GetList(x));
         }
 
         // return the Variable storage type
         public Type GetContainerType(string guid)
         {
-            return ((object)GetContainerInstance(guid)).GetType();
+            return ((object)ResolveEntry(guid, nameof(GetContainerType))).GetType();
         }
 
         // Get the type of the variable stored
         public Type GetContainedType(string guid)
         {
-            VariableStorageRoot container = GetContainerInstance(guid);
+            VariableStorageRoot container = ResolveEntry(guid, nameof(GetContainedType));
 
-            return GetVariableTypeInContainer(container);
-        }
-
-        private Type GetVariableTypeInContainer(VariableStorageRoot container)
-        {
-            StorableType containerMetadata = (StorableType)Attribute.GetCustomAttribute(container.GetType(), typeof(StorableType));
-
-            return containerMetadata.ReferenceType;
-        }
-
-        private void FillSelfStorageMetadatas()
-        {
-            var types = FindAllStorableRealTypes();
-
-            FillStorageTypesPerRealType(types);
-            FillListPerRealType(types);
-        }
-
-        private void FillListPerRealType(List<Type> types)
-        {
-            ListPerRealType = new Dictionary<Type, IList>();
-
-            foreach (var item in types)
-            {
-                ListPerRealType.Add(item, FindCorrespondingList(item));
-            }
-        }
-
-        private void FillStorageTypesPerRealType(List<Type> types)
-        {
-            StorageTypesPerRealType = new Dictionary<Type, Type>();
-
-            foreach (var item in types)
-            {
-                StorageTypesPerRealType.Add(item, GetContainerContaningType(item));
-            }
-        }
-
-        private List<Type> FindAllStorableRealTypes()
-        {
-            List<Type> vals = new List<Type>();
-            List<Type> types = new List<Type>();
-
-            vals = GetAllStorableTypes();
-            vals.ForEach(x =>
-            {
-                    types.Add(GetAttributeFromContainerType(x));
-            });
-
-            return types;
+            return TryGetDeclaredValueType(container);
         }
 
         public string GetGUIDFromNameAndType(string name, Type type)
         {
-            var possibleCandidate = GuidToNames.Where(x => x.Value == name); 
-            
+            var possibleCandidate = GuidToNames.Where(x => x.Value == name);
+
             return possibleCandidate.Where(x => GuidToType[x.Key] == type).First().Key;
         }
 
@@ -525,52 +906,96 @@ namespace CustomGraph
 
         #region Setters
 
+        // Sets an existing variable or, for an unknown GUID, adds a variable of type T under it
+        // ("" generates a GUID). The value is validated before anything is added.
         public string SetWithGUID<T>(string guid, object obj)
         {
-            if (!GuidToStorage.ContainsKey(guid)) guid = Add(typeof(T), "", guid);
-            SetValue(guid, obj);
+            if (guid == null)
+            {
+                throw new ArgumentNullException(nameof(guid), $"SetWithGUID: the variable GUID is null in {Describe()}.");
+            }
 
-            Debug.Log($"setting with GUID {GetName(guid)} to {((T)obj).ToString()}");
+            if (GuidToStorage.ContainsKey(guid))
+            {
+                SetValue(guid, obj);
+                return guid;
+            }
 
-            return guid;
+            StorageDescriptor descriptor = RequireDescriptor(typeof(T), nameof(SetWithGUID));
+            if (guid != "") RequireNewGuid(guid, nameof(SetWithGUID));
+            RequireAssignableValue(descriptor.ValueType, obj, guid, nameof(SetWithGUID));
+
+            string newGuid = Add(typeof(T), "", guid);
+            GuidToStorage[newGuid].SetValue(obj);
+
+            return newGuid;
         }
 
+        // Sets the first variable with this name or adds a variable of type T named so.
+        // The value is validated before anything is added.
         public string Set<T>(string name, object obj)
         {
             string guid = GetGUIDFromName(name);
 
-            if (guid == null)
-                guid = Add(typeof(T), name);
-            SetValue(guid, obj);
+            if (guid != null)
+            {
+                SetValue(guid, obj);
+                return guid;
+            }
+
+            StorageDescriptor descriptor = RequireDescriptor(typeof(T), nameof(Set));
+            RequireAssignableValue(descriptor.ValueType, obj, name, nameof(Set));
+
+            guid = Add(typeof(T), name);
+            GuidToStorage[guid].SetValue(obj);
 
             return guid;
         }
 
+        // Replaces a variable GUID. The wrapper and all indexes are rekeyed before the wrapper's
+        // OnUpdateGUID subscribers are notified, so they observe the new GUID only.
         public void SetGUID(string from, string to)
         {
-            VariableStorageRoot container = GetContainerInstance(from);
-            Type containedType = GuidToType[from];
+            VariableStorageRoot container = ResolveEntry(from, nameof(SetGUID));
 
-            container.setGuid(to);
+            if (to == null)
+            {
+                throw new ArgumentNullException(nameof(to), $"SetGUID: the new GUID for '{from}' is null in {Describe()}.");
+            }
+
+            if (string.Equals(from, to, StringComparison.Ordinal)) return;
+
+            RequireNewGuid(to, nameof(SetGUID));
+            StorageDescriptor descriptor = ResolveIndexedDescriptor(from, nameof(SetGUID));
+
+            container.GUID = to;
 
             GuidToNames.Remove(from);
             GuidToType.Remove(from);
             GuidToStorage.Remove(from);
 
-            GuidToNames.Add(to, container.Name);
-            GuidToType.Add(to, containedType);
             GuidToStorage.Add(to, container);
+            GuidToNames.Add(to, container.Name);
+            GuidToType.Add(to, descriptor.ValueType);
+
+            container.NotifyGuidUpdated(to);
         }
 
         public void SetName(string guid, string name)
         {
+            VariableStorageRoot container = ResolveEntry(guid, nameof(SetName));
+
+            container.Name = name;
             GuidToNames[guid] = name;
-            GetContainerInstance(guid).Name = name;
         }
 
         public void SetValue(string Guid, object value)
         {
-            GetContainerInstance(Guid).SetValue(value);
+            VariableStorageRoot container = ResolveEntry(Guid, nameof(SetValue));
+            StorageDescriptor descriptor = ResolveIndexedDescriptor(Guid, nameof(SetValue));
+
+            RequireAssignableValue(descriptor.ValueType, value, Guid, nameof(SetValue));
+            container.SetValue(value);
         }
 
         #endregion
@@ -584,7 +1009,7 @@ namespace CustomGraph
 
         public bool ContainsGuid(string guid)
         {
-            return GuidToNames.ContainsKey(guid);
+            return guid != null && GuidToStorage.ContainsKey(guid);
         }
 
         #endregion
@@ -625,7 +1050,7 @@ namespace CustomGraph
             Debug.Log("Names");
             foreach (var item in otherStorage.GetAllNames())
             {
-                if (GuidToNames.ContainsKey(item))
+                if (GuidToNames.ContainsValue(item))
                 {
                     Debug.Log("True");
                 }
@@ -637,17 +1062,16 @@ namespace CustomGraph
 
             foreach (var item in otherStorage.getAllGuids())
             {
-                if (otherStorage.GetContainerInstance(item) != GetContainerInstance(item))
+                otherStorage.TryGetContainerInstance(item, out VariableStorageRoot other);
+                TryGetContainerInstance(item, out VariableStorageRoot own);
+
+                if (other != own)
                 {
                     Debug.Log("Container not the same : " + item);
                 }
                 else
                 {
                     Debug.Log("container equivalent : " + item);
-                }
-                if (otherStorage.GetContainerInstance(item) == otherStorage.GetContainerInstance(item))
-                {
-                    Debug.Log("container equal itself.");
                 }
 
                 Debug.Log($"{(GuidToNames.ContainsKey(item) ? $"guid for {GuidToNames[item]} do match at least" : "guid don't event match")}");
@@ -657,10 +1081,16 @@ namespace CustomGraph
 
         public void DebugDictionnary()
         {
-            Debug.Log("DebugDictionnaries = " + ListPerRealType[typeof(int)].Count);
+            Debug.Log("DebugDictionnaries = " + (Ints == null ? 0 : Ints.Count));
             foreach (var item in GuidToNames)
             {
-                Debug.Log("[" + item.Key + "] [" + item.Value + "] [" + GuidToType[item.Key] + "]");
+                GuidToType.TryGetValue(item.Key, out Type type);
+                Debug.Log("[" + item.Key + "] [" + item.Value + "] [" + type + "]");
+            }
+
+            foreach (var issue in IntegrityIssues)
+            {
+                Debug.LogWarning(issue);
             }
         }
 
@@ -668,10 +1098,13 @@ namespace CustomGraph
         public new string ToString()
         {
             StringBuilder builder = new StringBuilder();
-            builder.Append("DebugDictionnaries = " + ListPerRealType[typeof(int)].Count);
+            builder.Append("DebugDictionnaries = " + (Ints == null ? 0 : Ints.Count));
             builder.AppendLine();
             foreach (var item in GuidToNames)
             {
+                GuidToType.TryGetValue(item.Key, out Type type);
+                TryGetFromGUID(item.Key, out object value);
+
                 builder.Append(string.Join("", new string[]
                 {
                     "[GUID][",
@@ -679,10 +1112,10 @@ namespace CustomGraph
                     "] [Name][",
                     item.Value,
                     "] [Type][",
-                    GuidToType[item.Key].ToString(),
+                    type == null ? "null" : type.ToString(),
                     "] [Value] [",
-                GuidToStorage[item.Key].GetValue().ToString(),
-                "]\n"
+                    value == null ? "null" : value.ToString(),
+                    "]\n"
                 }));
             }
 
@@ -692,38 +1125,34 @@ namespace CustomGraph
 
         public void DebugDictionnaryInDepth()
         {
-            foreach (var item in ListPerRealType)
+            foreach (var entry in this)
             {
-                if (item.Value.Count > 0)
-                {
-                    foreach (var elem in item.Value)
-                    {
-                        UnityEngine.Debug.Log(((VariableStorageRoot)elem).ToString());
-                    }
-                }
+                UnityEngine.Debug.Log(entry.GUID + " " + entry.Name + " " + entry.GetValue());
             }
         }
 
         public void DebugList(Type type)
         {
-            var vals = FindCorrespondingList(type);
+            if (!TryGetDescriptor(type, out StorageDescriptor descriptor))
+            {
+                Debug.Log($"{type} is not a supported variable type.");
+                return;
+            }
+
+            IList vals = GetList(descriptor);
 
             Debug.Log(vals);
-            Debug.Log(vals.Count);
-
-            foreach (var item in vals)
-            {
-                ((VariableStorageRoot)item).ToString();
-            }
+            Debug.Log(vals == null ? 0 : vals.Count);
         }
 
+        // Full clone: one new wrapper per indexed variable, preserving the wrapper GUIDs.
         public GraphVariables CreateDeepCopy()
         {
             GraphVariables newStorage = new GraphVariables();
 
-            foreach (var pair in ListPerRealType)
+            foreach (var descriptor in Descriptors)
             {
-                AddRow(newStorage, pair.Key, pair.Value);
+                AddRow(newStorage, descriptor.ValueType, GetList(descriptor));
             }
 
             return newStorage;
@@ -731,12 +1160,16 @@ namespace CustomGraph
 
         private void AddRow(GraphVariables newStorage, Type type, IList list)
         {
-            VariableStorageRoot tmp;
+            if (list == null) return;
 
             foreach (var item in list)
             {
-                tmp = (VariableStorageRoot)((VariableStorageRoot)item).Clone();
-                newStorage.Add(tmp, type);
+                VariableStorageRoot entry = item as VariableStorageRoot;
+
+                // Malformed entries are reported by the rebuild and not copied.
+                if (!IsIndexed(entry)) continue;
+
+                newStorage.Add((VariableStorageRoot)entry.Clone(), type);
             }
         }
 

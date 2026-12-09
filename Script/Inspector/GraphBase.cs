@@ -63,6 +63,26 @@ namespace CustomGraph
             return null;
         }
 
+        protected virtual void OnEnable()
+        {
+            ReportStorageIntegrity();
+        }
+
+        // Logs malformed serialized variables (null entries, missing or duplicate GUIDs, incompatible
+        // wrappers) with this graph asset as context. The entries themselves are left untouched.
+        public int ReportStorageIntegrity()
+        {
+            int issues = 0;
+
+            if (originalStorage != null)
+                issues += originalStorage.ReportIntegrityIssues(this, $"Graph '{name}' originalStorage");
+
+            if (blackboard != null && blackboard.storage != null && !ReferenceEquals(blackboard.storage, originalStorage))
+                issues += blackboard.storage.ReportIntegrityIssues(this, $"Graph '{name}' blackboard storage");
+
+            return issues;
+        }
+
         public virtual void OnAfterDeserialize() { }
 
         public virtual void OnBeforeSerialize()

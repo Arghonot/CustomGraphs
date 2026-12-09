@@ -36,6 +36,12 @@ namespace CustomGraph
             GUID = to;
         }
 
+        // Used by GraphVariables.SetGUID once the store has committed the new GUID.
+        internal void NotifyGuidUpdated(string to)
+        {
+            OnUpdateGUID?.Invoke(to);
+        }
+
         public VariableStorageRoot()
         {
             GUID = Guid.NewGuid().ToString();
