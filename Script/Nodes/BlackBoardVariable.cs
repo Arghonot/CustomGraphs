@@ -21,9 +21,10 @@ namespace CustomGraph
         private new void OnEnable()
         {
             base.OnEnable();
-            if (isGuidSet)
+            // A stale GUID keeps the last known name instead of reading another variable.
+            if (isGuidSet && Blackboard.storage.TryGetName(guid, out string storedName))
             {
-                _variableName = Blackboard.storage.GetName(guid);
+                _variableName = storedName;
             }
         }
 
@@ -40,12 +41,14 @@ namespace CustomGraph
 
         public void SetVariable(string newname, string newuid, int newIndex)
         {
+            var type = Blackboard.GetVariableType(newuid);
+
             if (isNameSet)
             {
                 if (GetOutputPort("Output") != null) RemoveDynamicPort("Output");
             }
 
-            if (GetOutputPort("Output") == null) AddDynamicOutput(Blackboard.GetVariableType(newuid), ConnectionType.Multiple, TypeConstraint.Strict, "Output");
+            if (GetOutputPort("Output") == null) AddDynamicOutput(type, ConnectionType.Multiple, TypeConstraint.Strict, "Output");
 
             UpdateGUID(newuid);
 
@@ -55,8 +58,12 @@ namespace CustomGraph
 
         private void UpdateGUID(string to)
         {
-            UnregisterPreviousVariable();
+            // Strict lookup: binding to an unknown GUID fails instead of binding another variable.
             var toVariableInstance = Blackboard.storage.GetContainerInstance(to);
+            UnregisterPreviousVariable();
+            // On a GUID replacement this is the same wrapper: avoid subscribing twice.
+            toVariableInstance.OnUpdateGUID -= UpdateGUID;
+            toVariableInstance.OnRemoveInstance -= UnregisterPreviousVariable;
             toVariableInstance.OnUpdateGUID += UpdateGUID;
             toVariableInstance.OnRemoveInstance += UnregisterPreviousVariable;
             _guid = to;
@@ -65,8 +72,8 @@ namespace CustomGraph
         private void UnregisterPreviousVariable()
         {
             if (isGuidSet) return;
-            // if already had a GUID stored
-            var toVariableInstance = Blackboard.storage.GetContainerInstance(_guid);
+            // if already had a GUID stored; a GUID that is no longer stored has nothing to unsubscribe
+            if (!Blackboard.storage.TryGetContainerInstance(_guid, out var toVariableInstance)) return;
 
             toVariableInstance.OnUpdateGUID -= UpdateGUID;
             toVariableInstance.OnRemoveInstance -= UnregisterPreviousVariable;
