@@ -486,16 +486,18 @@ namespace CustomGraph
             // Store mutations are rejected during this notification (see the class contract).
             if (entry.OnRemoveInstance != null)
             {
-                Action restore = CaptureRemovalState();
+                Action<bool> restore = CaptureStoreState();
+                bool notified = false;
                 _removalNotificationDepth++;
                 try
                 {
                     entry.OnDestroy();
+                    notified = true;
                 }
                 finally
                 {
                     _removalNotificationDepth--;
-                    restore();
+                    restore(!notified);
                 }
             }
 
@@ -507,9 +509,9 @@ namespace CustomGraph
             VariableStorageRoot.NotifyObservers(OnDataAddedOrRemoved, Guid, nameof(Remove));
         }
 
-        // Legacy public fields remain accessible during the provisional callback. Capture their data
-        // so writes that bypass the normal mutation guard cannot affect the store's commit or abort.
-        private Action CaptureRemovalState()
+        // Legacy public fields remain accessible during notifications. Capture the owned data
+        // so writes that bypass the normal mutation guard cannot affect the store.
+        private Action<bool> CaptureStoreState()
         {
             string storeGuid = GUID;
             var rows = Descriptors.Select(descriptor =>
@@ -526,7 +528,7 @@ namespace CustomGraph
             var restoreTypes = CaptureIndex(types);
             var restoreStorages = CaptureIndex(storages);
 
-            return () =>
+            return restoreSubscriptions =>
             {
                 GUID = storeGuid;
                 foreach (var row in rows)
@@ -537,7 +539,7 @@ namespace CustomGraph
                     row.list.Clear();
                     foreach (var record in row.records) row.list.Add(record);
                 }
-                foreach (var restore in entries) restore();
+                foreach (var restore in entries) restore(restoreSubscriptions);
                 restoreNames();
                 restoreTypes();
                 restoreStorages();
@@ -547,10 +549,12 @@ namespace CustomGraph
             };
         }
 
-        private static Action CaptureVariableState(VariableStorageRoot entry)
+        private static Action<bool> CaptureVariableState(VariableStorageRoot entry)
         {
             string guid = entry.GUID;
             string name = entry.Name;
+            var guidObservers = entry.OnUpdateGUID;
+            var removalObservers = entry.OnRemoveInstance;
             Type valueType = TryGetDeclaredValueType(entry);
             bool hasValue = valueType != null && TryGetDescriptor(valueType, out var descriptor) &&
                 descriptor.WrapperType.IsInstanceOfType(entry);
@@ -559,10 +563,15 @@ namespace CustomGraph
             var keys = curve?.keys;
             WrapMode before = curve?.preWrapMode ?? default;
             WrapMode after = curve?.postWrapMode ?? default;
-            return () =>
+            return restoreSubscriptions =>
             {
                 entry.GUID = guid;
                 entry.Name = name;
+                if (restoreSubscriptions)
+                {
+                    entry.OnUpdateGUID = guidObservers;
+                    entry.OnRemoveInstance = removalObservers;
+                }
                 if (!hasValue) return;
                 object currentValue = entry.GetValue();
                 bool unchanged = valueType.IsValueType ? Equals(currentValue, value) : ReferenceEquals(currentValue, value);
@@ -1135,6 +1144,14 @@ namespace CustomGraph
 
         // Replaces a variable GUID. The wrapper and all indexes are rekeyed before the wrapper's
         // OnUpdateGUID subscribers are notified, so they observe the new GUID only.
+        internal void SetOwnedGuid(VariableStorageRoot owner, string to)
+        {
+            RequireMutable(nameof(SetGUID));
+            if (!TryGetContainerInstance(owner.GUID, out var indexed) || !ReferenceEquals(indexed, owner))
+                throw new InvalidOperationException($"SetGUID: the wrapper's GUID '{owner.GUID}' does not identify that wrapper in {Describe()}. Rebuild the indexes before rekeying.");
+            SetGUID(owner.GUID, to);
+        }
+
         public void SetGUID(string from, string to)
         {
             RequireMutable(nameof(SetGUID));
@@ -1150,6 +1167,8 @@ namespace CustomGraph
             RequireNewGuid(to, nameof(SetGUID));
             StorageDescriptor descriptor = ResolveIndexedDescriptor(from, nameof(SetGUID));
             RequireUnambiguous(from, nameof(SetGUID));
+            if (container.GUID != from || IndexOfReference(GetList(descriptor), container) < 0)
+                throw new InvalidOperationException($"SetGUID: the index for '{from}' does not match the serialized wrapper in {Describe()}. Rebuild the indexes before rekeying.");
 
             container.GUID = to;
 
@@ -1161,10 +1180,12 @@ namespace CustomGraph
             GuidToNames.Add(to, container.Name);
             GuidToType.Add(to, descriptor.ValueType);
 
+            if (container.OnUpdateGUID == null) return;
+            Action<bool> restore = CaptureStoreState();
             _notifyingGuidUpdate = true;
             try
             {
-                VariableStorageRoot.NotifyObservers(container.OnUpdateGUID, to, nameof(SetGUID));
+                VariableStorageRoot.NotifyObservers(container.OnUpdateGUID, to, nameof(SetGUID), () => restore(false));
             }
             finally
             {

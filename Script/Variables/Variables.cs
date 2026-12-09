@@ -34,7 +34,7 @@ namespace CustomGraph
         {
             if (Owner != null)
             {
-                Owner.SetGUID(GUID, to);
+                Owner.SetOwnedGuid(this, to);
                 return;
             }
             OnUpdateGUID?.Invoke(to);
@@ -44,7 +44,7 @@ namespace CustomGraph
 
         // Post-commit observers are independent. A failure cannot reject committed data or
         // prevent later observers such as a bound Blackboard node from updating.
-        internal static void NotifyObservers(Action<string> observers, string guid, string operation)
+        internal static void NotifyObservers(Action<string> observers, string guid, string operation, Action restore = null)
         {
             if (observers == null) return;
             foreach (Action<string> observer in observers.GetInvocationList())
@@ -56,6 +56,10 @@ namespace CustomGraph
                 catch (Exception error)
                 {
                     Debug.LogWarning($"[GraphHelpers] {operation} committed for GUID '{guid}', but observer '{observer.Method.Name}' failed: {error}");
+                }
+                finally
+                {
+                    restore?.Invoke();
                 }
             }
         }

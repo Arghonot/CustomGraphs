@@ -216,6 +216,88 @@ namespace GraphHelpers.Tests
             }
         }
 
+        [Test]
+        public void SetGuid_WhenAnObserverEditsRawStorage_LaterObserversSeeTheCommittedState()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var wrapper = store.GetContainerInstance("a");
+            bool observed = false;
+            wrapper.OnUpdateGUID += _ =>
+            {
+                wrapper.GUID = "a";
+                store.Ints.Clear();
+                store.GuidToNames.Clear();
+            };
+            wrapper.OnUpdateGUID += guid => observed = wrapper.GUID == guid && store.Ints.Count == 2 && store.GetName(guid) == "A";
+
+            store.SetGUID("a", "c");
+
+            Assert.That(observed, Is.True);
+            Assert.That(store.GetContainerInstance("c"), Is.SameAs(wrapper));
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "raw GUID observer cannot undo the rekey");
+        }
+
+        [Test]
+        public void Remove_WhenALaterObserverAbortsRemoval_TheBlackboardNodeStaysSubscribed()
+        {
+            var graph = ScriptableObject.CreateInstance<IntGraph>();
+            try
+            {
+                graph.CreateBlackboard();
+                graph.blackboard.InitializeBlackboard();
+                graph.runtimeStorage = new GraphVariables();
+                var store = graph.originalStorage;
+                store.Add(typeof(int), "A", "a");
+                store.SetValue("a", 7);
+                var node = (BlackBoardVariable)graph.AddNode(typeof(BlackBoardVariable));
+                var wrapper = store.GetContainerInstance("a");
+                wrapper.OnRemoveInstance += () => throw new InvalidOperationException("later observer aborted removal");
+
+                Assert.Throws<InvalidOperationException>(() => store.Remove("a"));
+                store.SetGUID("a", "b");
+
+                Assert.That(node.guid, Is.EqualTo("b"));
+                Assert.That(node.Run(), Is.EqualTo(7));
+            }
+            finally
+            {
+                foreach (Node node in graph.nodes.ToList())
+                    if (node != null) UnityEngine.Object.DestroyImmediate(node);
+                UnityEngine.Object.DestroyImmediate(graph);
+            }
+        }
+
+        [Test]
+        public void SetVariable_WhenTheGuidIsMissing_PreservesTheExistingBindingAndConnection()
+        {
+            var graph = ScriptableObject.CreateInstance<IntGraph>();
+            try
+            {
+                graph.CreateBlackboard();
+                graph.blackboard.InitializeBlackboard();
+                graph.originalStorage.Add(typeof(int), "A", "a");
+                var node = (BlackBoardVariable)graph.AddNode(typeof(BlackBoardVariable));
+                var destination = graph.AddNode(typeof(IntNode));
+                var input = destination.AddDynamicInput(typeof(int), fieldName: "ValidationInput");
+                var output = node.GetOutputPort("Output");
+                output.Connect(input);
+                Assert.That(output.IsConnectedTo(input), Is.True);
+
+                Assert.Throws<System.Collections.Generic.KeyNotFoundException>(() => node.SetVariable("Missing", "missing", 99));
+
+                Assert.That(node.guid, Is.EqualTo("a"));
+                Assert.That(node.GetOutputPort("Output"), Is.SameAs(output));
+                Assert.That(output.IsConnectedTo(input), Is.True);
+                Assert.That(input.IsConnectedTo(output), Is.True);
+            }
+            finally
+            {
+                foreach (Node node in graph.nodes.ToList())
+                    if (node != null) UnityEngine.Object.DestroyImmediate(node);
+                UnityEngine.Object.DestroyImmediate(graph);
+            }
+        }
+
         // The production subscriber: a BlackBoardVariable node bound to the removed variable.
         [Test]
         public void Remove_OfAVariableBoundToABlackboardNode_UnsubscribesTheNode_AndKeepsTheStoreConsistent()

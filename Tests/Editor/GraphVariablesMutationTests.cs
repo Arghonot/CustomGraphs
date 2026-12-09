@@ -141,6 +141,27 @@ namespace GraphHelpers.Tests
             GraphVariablesTestUtility.AssertConsistentAndRebuildable(second, "second store after a wrapper transfer");
         }
 
+        [Test]
+        public void WrapperRekey_WithAStaleGuid_CannotRekeyADifferentWrapper()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var first = store.GetContainerInstance("a");
+            var second = store.GetContainerInstance("b");
+            first.GUID = "b";
+            second.GUID = "c";
+            var prior = StoreSnapshot.Capture(store);
+
+            Assert.Throws<InvalidOperationException>(() => first.setGuid("d"));
+            Assert.Throws<InvalidOperationException>(() => store.SetGUID("b", "d"));
+
+            prior.AssertUnchanged(store, "a stale index cannot rekey a different wrapper");
+            Assert.That(second.GUID, Is.EqualTo("c"));
+            Assert.That(store.ContainsGuid("d"), Is.False);
+            store.RebuildIndexes();
+            Assert.That(store.GetContainerInstance("b"), Is.SameAs(first));
+            Assert.That(store.GetContainerInstance("c"), Is.SameAs(second));
+        }
+
         #endregion
 
         #region Remove

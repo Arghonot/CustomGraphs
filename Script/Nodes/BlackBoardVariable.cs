@@ -41,12 +41,14 @@ namespace CustomGraph
 
         public void SetVariable(string newname, string newuid, int newIndex)
         {
+            var type = Blackboard.GetVariableType(newuid);
+
             if (isNameSet)
             {
                 if (GetOutputPort("Output") != null) RemoveDynamicPort("Output");
             }
 
-            if (GetOutputPort("Output") == null) AddDynamicOutput(Blackboard.GetVariableType(newuid), ConnectionType.Multiple, TypeConstraint.Strict, "Output");
+            if (GetOutputPort("Output") == null) AddDynamicOutput(type, ConnectionType.Multiple, TypeConstraint.Strict, "Output");
 
             UpdateGUID(newuid);
 
@@ -56,9 +58,9 @@ namespace CustomGraph
 
         private void UpdateGUID(string to)
         {
-            UnregisterPreviousVariable();
             // Strict lookup: binding to an unknown GUID fails instead of binding another variable.
             var toVariableInstance = Blackboard.storage.GetContainerInstance(to);
+            UnregisterPreviousVariable();
             // On a GUID replacement this is the same wrapper: avoid subscribing twice.
             toVariableInstance.OnUpdateGUID -= UpdateGUID;
             toVariableInstance.OnRemoveInstance -= UnregisterPreviousVariable;
