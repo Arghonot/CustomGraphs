@@ -472,6 +472,12 @@ namespace CustomGraph
             {
                 entry.OnDestroy();
             }
+            catch
+            {
+                // Restore the indexed identity if a legacy wrapper rekey bypassed the store guard.
+                entry.GUID = Guid;
+                throw;
+            }
             finally
             {
                 _removalNotificationDepth--;
@@ -914,20 +920,9 @@ namespace CustomGraph
 
         public VariableStorageRoot getContainerFromListFromID(string guid)
         {
-            ResolveEntry(guid, nameof(getContainerFromListFromID));
+            VariableStorageRoot entry = ResolveEntry(guid, nameof(getContainerFromListFromID));
             IList list = GetList(ResolveIndexedDescriptor(guid, nameof(getContainerFromListFromID)));
-
-            if (list == null) return null;
-
-            foreach (var item in list)
-            {
-                if (item is VariableStorageRoot entry && entry.GUID == guid)
-                {
-                    return entry;
-                }
-            }
-
-            return null;
+            return IndexOfReference(list, entry) >= 0 ? entry : null;
         }
 
         public T GetValue<T>(string guid)

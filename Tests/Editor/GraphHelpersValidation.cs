@@ -25,6 +25,19 @@ namespace GraphHelpers.Tests
         }
     }
 
+    /// <summary>Independent expected leaf count for a test with data supplied by a parameter source.</summary>
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
+    public sealed class GraphHelpersExpectedCasesAttribute : Attribute
+    {
+        public int Count { get; }
+
+        public GraphHelpersExpectedCasesAttribute(int count)
+        {
+            if (count < 1) throw new ArgumentOutOfRangeException(nameof(count));
+            Count = count;
+        }
+    }
+
     /// <summary>Result of one test case.</summary>
     public sealed class GraphHelpersTestResult
     {
@@ -54,6 +67,7 @@ namespace GraphHelpers.Tests
         public readonly List<GraphHelpersTestResult> Results = new List<GraphHelpersTestResult>();
         /// <summary>Test methods the selection must contain, found by reflection over the test assembly.</summary>
         public readonly List<string> ExpectedMethods = new List<string>();
+        public readonly Dictionary<string, int> ExpectedCaseCounts = new Dictionary<string, int>();
         /// <summary>Test cases of the selection discovered by the test runner (full names).</summary>
         public readonly List<string> DiscoveredCases = new List<string>();
         /// <summary>Expected methods without a discovered case, and discovered cases that did not execute.</summary>
@@ -178,18 +192,33 @@ namespace GraphHelpers.Tests
             return fixture.FullName + "." + method;
         }
 
-        /// <summary>Test methods of the selection, by reflection over the test assembly ("Namespace.Fixture.Method").</summary>
-        public static List<string> ExpectedMethods(string group)
+        private static IEnumerable<(string key, MethodInfo method)> SelectedMethods(string group)
         {
             return typeof(GraphHelpersValidation).Assembly.GetTypes()
                 .Where(t => t.IsClass && !t.IsAbstract)
                 .Where(t => group == CompleteSuite || FixtureCategories(t).Contains(group))
                 .SelectMany(t => t.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public)
                     .Where(IsTestMethod)
-                    .Select(m => MethodKey(t, m.Name)))
-                .Distinct()
-                .OrderBy(x => x, StringComparer.Ordinal)
-                .ToList();
+                    .Select(m => (MethodKey(t, m.Name), m)));
+        }
+
+        /// <summary>Test methods of the selection, by reflection over the test assembly ("Namespace.Fixture.Method").</summary>
+        public static List<string> ExpectedMethods(string group)
+        {
+            return SelectedMethods(group).Select(x => x.key).Distinct().OrderBy(x => x, StringComparer.Ordinal).ToList();
+        }
+
+        private static int ExpectedCaseCount(MethodInfo method)
+        {
+            var expected = method.GetCustomAttribute<GraphHelpersExpectedCasesAttribute>();
+            if (expected != null) return expected.Count;
+
+            int literalCases = method.GetCustomAttributes(typeof(TestCaseAttribute), true).Length;
+            bool usesCaseSource = method.IsDefined(typeof(TestCaseSourceAttribute), true);
+            if (usesCaseSource || (method.GetParameters().Length != 0 && literalCases == 0))
+                throw new InvalidOperationException($"{method.DeclaringType.FullName}.{method.Name} needs an explicit GraphHelpersExpectedCases count.");
+
+            return Math.Max(1, literalCases);
         }
 
         private static MethodInfo MethodOf(ITestAdaptor test)
@@ -312,7 +341,19 @@ namespace GraphHelpers.Tests
             if (group != CompleteSuite) filter.categoryNames = new[] { group };
 
             var report = new GraphHelpersValidationReport { Group = group };
-            report.ExpectedMethods.AddRange(ExpectedMethods(group));
+            try
+            {
+                foreach (var (key, method) in SelectedMethods(group).OrderBy(x => x.key, StringComparer.Ordinal))
+                {
+                    report.ExpectedCaseCounts.Add(key, ExpectedCaseCount(method));
+                    report.ExpectedMethods.Add(key);
+                }
+            }
+            catch (Exception e)
+            {
+                report.RunnerErrors.Add($"Cannot establish the expected test inventory: {e.Message}");
+                return report;
+            }
 
             var collector = new Collector(report);
             var api = ScriptableObject.CreateInstance<TestRunnerApi>();
@@ -341,14 +382,16 @@ namespace GraphHelpers.Tests
             return report;
         }
 
-        /// <summary>Records expected methods without a discovered case and discovered cases without a result.</summary>
+        /// <summary>Compares independently expected leaf counts with discovery, then checks each leaf executed.</summary>
         internal static void CompleteInventory(GraphHelpersValidationReport report, IDictionary<string, string> discoveredMethodKeys)
         {
-            var discoveredMethods = new HashSet<string>(discoveredMethodKeys.Values);
+            var counts = discoveredMethodKeys.Values.GroupBy(key => key).ToDictionary(group => group.Key, group => group.Count());
             foreach (var expected in report.ExpectedMethods)
             {
-                if (!discoveredMethods.Contains(expected))
-                    report.MissingCases.Add($"{expected}: expected test method was not discovered");
+                int required = report.ExpectedCaseCounts.TryGetValue(expected, out int count) ? count : 1;
+                counts.TryGetValue(expected, out int discovered);
+                if (discovered < required)
+                    report.MissingCases.Add($"{expected}: discovered {discovered} of {required} expected test cases");
             }
 
             var executed = new HashSet<string>(report.Results.Select(x => x.FullName));

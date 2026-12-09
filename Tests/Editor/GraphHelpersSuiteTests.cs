@@ -124,6 +124,20 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        public void Report_FailsWhenAParameterizedMethodIsOnlyPartlyDiscovered()
+        {
+            var report = OneCase(TestStatus.Passed, false);
+            report.ExpectedMethods.Add("A.Case");
+            report.ExpectedCaseCounts.Add("A.Case", 3);
+
+            GraphHelpersValidation.CompleteInventory(report,
+                new System.Collections.Generic.Dictionary<string, string> { { "A.Case", "A.Case" } });
+
+            Assert.That(report.Succeeded, Is.False);
+            Assert.That(report.MissingCases, Has.Some.Contains("discovered 1 of 3"));
+        }
+
+        [Test]
         public void ExpectedInventory_ListsEveryTestMethodOfTheSelection()
         {
             var all = GraphHelpersValidation.ExpectedMethods(GraphHelpersValidation.CompleteSuite);

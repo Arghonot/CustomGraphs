@@ -1,7 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using CustomGraph;
 using NUnit.Framework;
 using UnityEditor;
@@ -24,6 +26,10 @@ namespace GraphHelpers.Tests
 
         // Disposable fixtures from validation runs are not reference assets.
         private static readonly string[] ExcludedPathFragments = { "/UnityHarnessScratch/", "/" + TempFolderPrefix };
+        private static readonly FieldInfo ConnectionRecords = typeof(NodePort).GetField("connections", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly Type ConnectionRecordType = typeof(NodePort).GetNestedType("PortConnection", BindingFlags.NonPublic);
+        private static readonly FieldInfo ConnectionNode = ConnectionRecordType?.GetField("node");
+        private static readonly FieldInfo ConnectionFieldName = ConnectionRecordType?.GetField("fieldName");
 
         private string _folder;
 
@@ -265,6 +271,77 @@ namespace GraphHelpers.Tests
             }
         }
 
+        // XNode's public connection getter prunes broken records. Inspect the stored records directly
+        // in these Editor-only checks so validation is safe to run on live, dirty graphs.
+        public static IEnumerable<(Node node, string fieldName)> ReadStoredConnections(NodePort port)
+        {
+            if (ConnectionRecords == null || ConnectionNode == null || ConnectionFieldName == null)
+                throw new InvalidOperationException("The pinned XNode connection layout changed. Update the read-only validation adapter.");
+
+            if (!(ConnectionRecords.GetValue(port) is IList records)) yield break;
+            foreach (object record in records)
+            {
+                yield return record == null ? (null, null) :
+                    ((Node)ConnectionNode.GetValue(record), (string)ConnectionFieldName.GetValue(record));
+            }
+        }
+
+        private static int InspectConnections(GraphBase graph, Node node, string path, List<string> problems)
+        {
+            int count = 0;
+            foreach (NodePort port in node.Ports)
+            {
+                foreach (var (target, fieldName) in ReadStoredConnections(port))
+                {
+                    count++;
+                    if (target == null || !graph.nodes.Contains(target))
+                    {
+                        problems.Add($"{path}: {node.name}.{port.fieldName} has a missing or external connection target for '{fieldName}'");
+                        continue;
+                    }
+
+                    NodePort other = string.IsNullOrEmpty(fieldName) ? null : target.GetPort(fieldName);
+                    if (other == null)
+                        problems.Add($"{path}: {node.name}.{port.fieldName} has a missing target port '{target.name}.{fieldName}'");
+                    else if (!ReadStoredConnections(other).Any(link => link.node == node && link.fieldName == port.fieldName))
+                        problems.Add($"{path}: {node.name}.{port.fieldName} -> {target.name}.{fieldName} is not reciprocal");
+                }
+            }
+
+            return count;
+        }
+
+        [Test]
+        public void ConnectionInspection_ReportsABrokenLinkWithoutPruningIt()
+        {
+            var graph = ScriptableObject.CreateInstance<IntGraph>();
+            try
+            {
+                var source = graph.AddNode(typeof(IntNode));
+                var target = graph.AddNode(typeof(IntNode));
+                var output = source.AddDynamicOutput(typeof(int), fieldName: "validationOutput");
+                output.Connect(target.AddDynamicInput(typeof(int), fieldName: "brokenInput"));
+                output.Connect(target.AddDynamicInput(typeof(int), fieldName: "validInput"));
+
+                var originalRecords = (IList)ConnectionRecords.GetValue(output);
+                object brokenRecord = originalRecords[0];
+                ConnectionFieldName.SetValue(brokenRecord, "missingInput");
+                var problems = new List<string>();
+
+                Assert.That(InspectConnections(graph, source, "disposable graph", problems), Is.EqualTo(2));
+                Assert.That(problems.Count, Is.EqualTo(1));
+                StringAssert.Contains("missingInput", problems[0]);
+                Assert.That(originalRecords.Count, Is.EqualTo(2));
+                Assert.That(originalRecords[0], Is.SameAs(brokenRecord));
+                Assert.That(ConnectionFieldName.GetValue(brokenRecord), Is.EqualTo("missingInput"));
+            }
+            finally
+            {
+                foreach (Node node in graph.nodes.ToArray()) UnityEngine.Object.DestroyImmediate(node);
+                UnityEngine.Object.DestroyImmediate(graph);
+            }
+        }
+
         [Test]
         [GraphHelpersOptional(NeedsProjectGraphs)]
         public void ProjectGraphAssets_NodeConnectionsAndVariableBindingsResolve()
@@ -288,17 +365,7 @@ namespace GraphHelpers.Tests
                         continue;
                     }
 
-                    foreach (NodePort port in node.Ports)
-                    {
-                        foreach (NodePort other in port.GetConnections())
-                        {
-                            connections++;
-                            if (other == null || other.node == null || !graph.nodes.Contains(other.node))
-                                problems.Add($"{path}: {node.name}.{port.fieldName} connects outside the graph");
-                            else if (!other.IsConnectedTo(port))
-                                problems.Add($"{path}: {node.name}.{port.fieldName} -> {other.node.name}.{other.fieldName} is not reciprocal");
-                        }
-                    }
+                    connections += InspectConnections(graph, node, path, problems);
 
                     if (node is BlackBoardVariable variable && !string.IsNullOrEmpty(variable.guid))
                     {

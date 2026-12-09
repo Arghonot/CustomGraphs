@@ -125,6 +125,26 @@ namespace GraphHelpers.Tests
             GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after Remove with a direct wrapper rekey");
         }
 
+        [Test]
+        public void Remove_WhenADirectWrapperRekeyIsFollowedByAnException_RestoresTheIndexedIdentity()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var wrapper = store.GetContainerInstance("a");
+            var original = StoreSnapshot.Capture(store);
+            wrapper.OnRemoveInstance += () =>
+            {
+                wrapper.setGuid("direct-rekey");
+                throw new InvalidOperationException("abort removal");
+            };
+
+            Assert.Throws<InvalidOperationException>(() => store.Remove("a"));
+
+            original.AssertUnchanged(store, "after aborted direct rekey");
+            Assert.That(store.GetContainerInstance("a"), Is.SameAs(wrapper));
+            Assert.That(store.ContainsGuid("direct-rekey"), Is.False);
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after aborted direct rekey");
+        }
+
         // The production subscriber: a BlackBoardVariable node bound to the removed variable.
         [Test]
         public void Remove_OfAVariableBoundToABlackboardNode_UnsubscribesTheNode_AndKeepsTheStoreConsistent()

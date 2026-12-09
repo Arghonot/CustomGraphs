@@ -149,6 +149,21 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        public void ListLookup_UsesTheIndexedWrapperWhenAnEarlierRecordWasRejected()
+        {
+            var store = new GraphVariables();
+            var retained = new MismatchedIntVariable { GUID = "shared", Name = "Retained", Value = 9 };
+            var indexed = new IntVariable { GUID = "shared", Name = "Indexed", Value = 1 };
+            store.Ints.Add(retained);
+            store.Ints.Add(indexed);
+            store.RebuildIndexes();
+
+            Assert.That(store.GetContainerInstance("shared"), Is.SameAs(indexed));
+            Assert.That(store.getContainerFromListFromID("shared"), Is.SameAs(indexed));
+            Assert.That(store.Ints, Is.EqualTo(new IntVariable[] { retained, indexed }));
+        }
+
+        [Test]
         public void SuccessfulMutations_OnAMalformedStore_ResolveTheSameWrappersAfterRebuild()
         {
             var store = DuplicateStore();

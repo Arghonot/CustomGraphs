@@ -46,6 +46,7 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        [GraphHelpersExpectedCases(12)]
         public void EverySupportedType_CanBeAddedSetReadAndListed([ValueSource(nameof(ValueTypes))] Type valueType)
         {
             var store = new GraphVariables();
@@ -63,6 +64,7 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        [GraphHelpersExpectedCases(12)]
         public void EverySupportedType_RejectsAValueOfAnotherType([ValueSource(nameof(ValueTypes))] Type valueType)
         {
             var store = new GraphVariables();
@@ -77,6 +79,7 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        [GraphHelpersExpectedCases(12)]
         public void ReferenceTypes_AcceptNull_AndValueTypes_RejectIt([ValueSource(nameof(ValueTypes))] Type valueType)
         {
             var store = new GraphVariables();
