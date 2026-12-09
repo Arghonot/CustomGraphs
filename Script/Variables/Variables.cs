@@ -24,6 +24,7 @@ namespace CustomGraph
     {
         [SerializeField] public string GUID;
         [SerializeField] public string Name;
+        [NonSerialized] internal GraphVariables Owner;
 
         public Action<string> OnUpdateGUID;
         public Action OnRemoveInstance;
@@ -31,15 +32,32 @@ namespace CustomGraph
 
         public void setGuid(string to)
         {
+            if (Owner != null)
+            {
+                Owner.SetGUID(GUID, to);
+                return;
+            }
             OnUpdateGUID?.Invoke(to);
 
             GUID = to;
         }
 
-        // Used by GraphVariables.SetGUID once the store has committed the new GUID.
-        internal void NotifyGuidUpdated(string to)
+        // Post-commit observers are independent. A failure cannot reject committed data or
+        // prevent later observers such as a bound Blackboard node from updating.
+        internal static void NotifyObservers(Action<string> observers, string guid, string operation)
         {
-            OnUpdateGUID?.Invoke(to);
+            if (observers == null) return;
+            foreach (Action<string> observer in observers.GetInvocationList())
+            {
+                try
+                {
+                    observer(guid);
+                }
+                catch (Exception error)
+                {
+                    Debug.LogWarning($"[GraphHelpers] {operation} committed for GUID '{guid}', but observer '{observer.Method.Name}' failed: {error}");
+                }
+            }
         }
 
         public VariableStorageRoot()

@@ -1,8 +1,10 @@
 using System;
 using System.Linq;
+using System.Text.RegularExpressions;
 using CustomGraph;
 using NUnit.Framework;
 using UnityEngine;
+using UnityEngine.TestTools;
 using XNode;
 
 namespace GraphHelpers.Tests
@@ -109,13 +111,13 @@ namespace GraphHelpers.Tests
             GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after Remove with rejected nested mutations");
         }
 
-        // Bypassing the store (wrapper.setGuid) cannot leave an index pointing at the removed wrapper.
+        // A direct field write bypasses the store but cannot leave an index with the wrong key.
         [Test]
         public void Remove_WhenASubscriberChangesTheWrapperGuidDirectly_LeavesNoIndexEntry()
         {
             var store = GraphVariablesTestUtility.TwoInts();
             var removed = store.GetContainerInstance("a");
-            removed.OnRemoveInstance += () => removed.setGuid("rekeyed-directly");
+            removed.OnRemoveInstance += () => removed.GUID = "rekeyed-directly";
 
             store.Remove("a");
 
@@ -133,7 +135,7 @@ namespace GraphHelpers.Tests
             var original = StoreSnapshot.Capture(store);
             wrapper.OnRemoveInstance += () =>
             {
-                wrapper.setGuid("direct-rekey");
+                wrapper.GUID = "direct-rekey";
                 throw new InvalidOperationException("abort removal");
             };
 
@@ -143,6 +145,75 @@ namespace GraphHelpers.Tests
             Assert.That(store.GetContainerInstance("a"), Is.SameAs(wrapper));
             Assert.That(store.ContainsGuid("direct-rekey"), Is.False);
             GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after aborted direct rekey");
+        }
+
+        [Test]
+        public void Remove_WhenASubscriberEditsThePublicListAndValuesThenThrows_RestoresStorage()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var removed = (IntVariable)store.GetContainerInstance("a");
+            var other = (IntVariable)store.GetContainerInstance("b");
+            var original = StoreSnapshot.Capture(store);
+            removed.OnRemoveInstance += () =>
+            {
+                store.Ints.Remove(removed);
+                other.Value = 900;
+                store.GuidToStorage.Clear();
+                throw new InvalidOperationException("abort removal");
+            };
+
+            Assert.Throws<InvalidOperationException>(() => store.Remove("a"));
+
+            original.AssertUnchanged(store, "a rejected removal preserves the public lists, indexes and values");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after a callback edited raw storage then threw");
+        }
+
+        [Test]
+        public void Remove_WhenASubscriberEditsThePublicListWithoutThrowing_RemovesOnlyTheRequestedRecord()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var removed = (IntVariable)store.GetContainerInstance("a");
+            removed.OnRemoveInstance += () => store.Ints.Clear();
+
+            store.Remove("a");
+
+            Assert.That(store.GetFromGUID("b"), Is.EqualTo(2));
+            AssertNoIndexReferences(store, removed, "after removing a variable with a raw-list observer");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "a removal observer cannot clear an unrelated record");
+        }
+
+        [Test]
+        public void SetGuid_WhenAnEarlierObserverThrows_StillUpdatesTheBoundBlackboardNode()
+        {
+            var graph = ScriptableObject.CreateInstance<IntGraph>();
+            try
+            {
+                graph.CreateBlackboard();
+                graph.blackboard.InitializeBlackboard();
+                graph.runtimeStorage = new GraphVariables();
+                var store = graph.originalStorage;
+                store.Add(typeof(int), "A", "a");
+                store.SetValue("a", 7);
+                var wrapper = store.GetContainerInstance("a");
+                wrapper.OnUpdateGUID += _ => throw new InvalidOperationException("earlier observer failed");
+                var node = (BlackBoardVariable)graph.AddNode(typeof(BlackBoardVariable));
+                node.SetVariable("A", "a", 0);
+
+                LogAssert.Expect(LogType.Warning, new Regex("SetGUID committed for GUID 'b'.*earlier observer failed"));
+                store.SetGUID("a", "b");
+
+                Assert.That(node.guid, Is.EqualTo("b"));
+                Assert.That(node.Run(), Is.EqualTo(7));
+                Assert.That(store.ContainsGuid("a"), Is.False);
+                Assert.That(store.GetContainerInstance("b"), Is.SameAs(wrapper));
+                GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after committing a rekey and reporting an observer failure");
+            }
+            finally
+            {
+                foreach (Node node in graph.nodes.ToList())
+                    if (node != null) UnityEngine.Object.DestroyImmediate(node);
+                UnityEngine.Object.DestroyImmediate(graph);
+            }
         }
 
         // The production subscriber: a BlackBoardVariable node bound to the removed variable.

@@ -32,8 +32,9 @@ namespace CustomGraph
     // - Removal callbacks: Remove notifies the wrapper's OnRemoveInstance subscribers while the variable
     //   is still stored and readable. During that notification every mutation of this store is rejected
     //   with InvalidOperationException (reads stay allowed). A subscriber exception aborts the removal
-    //   and leaves the store unchanged. After the notification the removal is committed and no index
-    //   keeps pointing at the removed wrapper.
+    //   and leaves the store unchanged. Direct writes to legacy public lists, indexes or stored values
+    //   during this notification are rolled back. After the notification the removal is committed.
+    // - Each indexed mutable wrapper belongs to one store. Use CreateCopy to insert it in another.
     [Serializable]
     public partial class GraphVariables : ISerializationCallbackReceiver, IEnumerable
     {
@@ -81,6 +82,7 @@ namespace CustomGraph
 
         [NonSerialized] private List<string> _integrityIssues = new List<string>();
         [NonSerialized] private int _removalNotificationDepth;
+        [NonSerialized] private bool _notifyingGuidUpdate;
 
         #region Type registry
 
@@ -254,6 +256,7 @@ namespace CustomGraph
 
         public void OnAfterDeserialize()
         {
+            RequireMutable(nameof(OnAfterDeserialize));
             ReinitObjectDictionnary();
         }
 
@@ -298,6 +301,12 @@ namespace CustomGraph
                         continue;
                     }
 
+                    if (entry.Owner != null && entry.Owner != this)
+                    {
+                        issues.Add($"{Describe()}: entry {location} (GUID '{entry.GUID}') belongs to another store; it is kept but not indexed.");
+                        continue;
+                    }
+
                     Type declaredType = TryGetDeclaredValueType(entry);
                     if (!descriptor.WrapperType.IsInstanceOfType(entry) || declaredType != descriptor.ValueType)
                     {
@@ -324,6 +333,13 @@ namespace CustomGraph
                 }
             }
 
+            var retainedEntries = new HashSet<VariableStorageRoot>(storages.Values);
+            if (GuidToStorage != null)
+            {
+                foreach (var entry in GuidToStorage.Values)
+                    if (entry != null && entry.Owner == this && !retainedEntries.Contains(entry)) entry.Owner = null;
+            }
+            foreach (var entry in retainedEntries) entry.Owner = this;
             GuidToStorage = storages;
             GuidToNames = names;
             GuidToType = types;
@@ -460,55 +476,121 @@ namespace CustomGraph
             RequireUnambiguous(Guid, nameof(Remove));
             IList list = GetList(descriptor);
 
-            if (IndexOfReference(list, entry) < 0)
+            int index = IndexOfReference(list, entry);
+            if (index < 0)
             {
                 throw new InvalidOperationException($"Remove: variable '{Guid}' is indexed but missing from list '{descriptor.ListField.Name}' in {Describe()}. Nothing was removed; rebuild the indexes.");
             }
 
             // Wrapper subscribers are told before the removal, while the variable is still readable.
             // Store mutations are rejected during this notification (see the class contract).
-            _removalNotificationDepth++;
-            try
+            if (entry.OnRemoveInstance != null)
             {
-                entry.OnDestroy();
-            }
-            catch
-            {
-                // Restore the indexed identity if a legacy wrapper rekey bypassed the store guard.
-                entry.GUID = Guid;
-                throw;
-            }
-            finally
-            {
-                _removalNotificationDepth--;
-            }
-
-            int index = IndexOfReference(list, entry);
-            if (index < 0)
-            {
-                throw new InvalidOperationException($"Remove: variable '{Guid}' was removed from list '{descriptor.ListField.Name}' by an OnRemoveInstance subscriber in {Describe()}. Rebuild the indexes.");
+                Action restore = CaptureRemovalState();
+                _removalNotificationDepth++;
+                try
+                {
+                    entry.OnDestroy();
+                }
+                finally
+                {
+                    _removalNotificationDepth--;
+                    restore();
+                }
             }
 
             list.RemoveAt(index);
             GuidToStorage.Remove(Guid);
             GuidToNames.Remove(Guid);
             GuidToType.Remove(Guid);
+            entry.Owner = null;
+            VariableStorageRoot.NotifyObservers(OnDataAddedOrRemoved, Guid, nameof(Remove));
+        }
 
-            // A subscriber may have changed the wrapper's GUID field directly: no index may keep
-            // pointing at the removed wrapper under any key.
-            foreach (string staleKey in GuidToStorage.Where(x => ReferenceEquals(x.Value, entry)).Select(x => x.Key).ToList())
+        // Legacy public fields remain accessible during the provisional callback. Capture their data
+        // so writes that bypass the normal mutation guard cannot affect the store's commit or abort.
+        private Action CaptureRemovalState()
+        {
+            string storeGuid = GUID;
+            var rows = Descriptors.Select(descriptor =>
             {
-                GuidToStorage.Remove(staleKey);
-                GuidToNames.Remove(staleKey);
-                GuidToType.Remove(staleKey);
-            }
+                IList list = GetList(descriptor);
+                return (descriptor, list, records: list?.Cast<object>().ToArray() ?? Array.Empty<object>());
+            }).ToArray();
+            var entries = rows.SelectMany(row => row.records).OfType<VariableStorageRoot>().Distinct()
+                .Where(entry => entry.Owner == null || entry.Owner == this).Select(CaptureVariableState).ToArray();
+            var names = GuidToNames;
+            var types = GuidToType;
+            var storages = GuidToStorage;
+            var restoreNames = CaptureIndex(names);
+            var restoreTypes = CaptureIndex(types);
+            var restoreStorages = CaptureIndex(storages);
 
-            OnDataAddedOrRemoved?.Invoke(Guid);
+            return () =>
+            {
+                GUID = storeGuid;
+                foreach (var row in rows)
+                {
+                    if (!ReferenceEquals(GetList(row.descriptor), row.list))
+                        row.descriptor.ListField.SetValue(this, row.list);
+                    if (row.list == null || row.list.Cast<object>().SequenceEqual(row.records)) continue;
+                    row.list.Clear();
+                    foreach (var record in row.records) row.list.Add(record);
+                }
+                foreach (var restore in entries) restore();
+                restoreNames();
+                restoreTypes();
+                restoreStorages();
+                GuidToNames = names;
+                GuidToType = types;
+                GuidToStorage = storages;
+            };
+        }
+
+        private static Action CaptureVariableState(VariableStorageRoot entry)
+        {
+            string guid = entry.GUID;
+            string name = entry.Name;
+            Type valueType = TryGetDeclaredValueType(entry);
+            bool hasValue = valueType != null && TryGetDescriptor(valueType, out var descriptor) &&
+                descriptor.WrapperType.IsInstanceOfType(entry);
+            object value = hasValue ? entry.GetValue() : null;
+            var curve = value as AnimationCurve;
+            var keys = curve?.keys;
+            WrapMode before = curve?.preWrapMode ?? default;
+            WrapMode after = curve?.postWrapMode ?? default;
+            return () =>
+            {
+                entry.GUID = guid;
+                entry.Name = name;
+                if (!hasValue) return;
+                object currentValue = entry.GetValue();
+                bool unchanged = valueType.IsValueType ? Equals(currentValue, value) : ReferenceEquals(currentValue, value);
+                if (!unchanged) entry.SetValue(value);
+                if (curve == null) return;
+                if (!curve.keys.SequenceEqual(keys)) curve.keys = keys;
+                if (curve.preWrapMode != before) curve.preWrapMode = before;
+                if (curve.postWrapMode != after) curve.postWrapMode = after;
+            };
+        }
+
+        private static Action CaptureIndex<T>(Dictionary<string, T> index)
+        {
+            var records = index.ToArray();
+            return () =>
+            {
+                if (index.SequenceEqual(records)) return;
+                index.Clear();
+                foreach (var record in records) index.Add(record.Key, record.Value);
+            };
         }
 
         public void Flush()
         {
             RequireMutable(nameof(Flush));
+
+            foreach (var entry in GuidToStorage.Values)
+                if (entry != null && entry.Owner == this) entry.Owner = null;
 
             foreach (var descriptor in Descriptors)
             {
@@ -576,7 +658,7 @@ namespace CustomGraph
 
             InsertEntry(descriptor, copy);
 
-            OnDataAddedOrRemoved?.Invoke(copy.GUID);
+            VariableStorageRoot.NotifyObservers(OnDataAddedOrRemoved, copy.GUID, nameof(CreateCopy));
             return copy.GUID;
         }
 
@@ -593,13 +675,16 @@ namespace CustomGraph
             RequireCompatibleWrapper(descriptor, newVal, nameof(Add));
             RequireNewGuid(newVal.GUID, nameof(Add));
 
+            if (newVal.Owner != null && newVal.Owner != this)
+                throw new ArgumentException($"Add: the wrapper already belongs to another store. Use CreateCopy to copy it into {Describe()}.", nameof(newVal));
+
             if (GuidToStorage.Values.Any(x => ReferenceEquals(x, newVal)) || FindRecordLocations(x => ReferenceEquals(x, newVal)).Count > 0)
             {
                 throw new ArgumentException($"Add: this wrapper instance is already stored in {Describe()}.", nameof(newVal));
             }
 
             InsertEntry(descriptor, newVal);
-            OnDataAddedOrRemoved?.Invoke(newVal.GUID);
+            VariableStorageRoot.NotifyObservers(OnDataAddedOrRemoved, newVal.GUID, nameof(Add));
 
             return newVal.GUID;
         }
@@ -647,6 +732,7 @@ namespace CustomGraph
             GuidToStorage.Add(entry.GUID, entry);
             GuidToNames.Add(entry.GUID, entry.Name);
             GuidToType.Add(entry.GUID, descriptor.ValueType);
+            entry.Owner = this;
         }
 
         #endregion
@@ -744,6 +830,10 @@ namespace CustomGraph
             if (_removalNotificationDepth > 0)
             {
                 throw new InvalidOperationException($"{operation}: {Describe()} is notifying OnRemoveInstance subscribers of a removal; the store cannot be modified until Remove completes.");
+            }
+            if (_notifyingGuidUpdate)
+            {
+                throw new InvalidOperationException($"{operation}: {Describe()} is notifying OnUpdateGUID subscribers; the store cannot be modified until the notification completes.");
             }
         }
 
@@ -1071,7 +1161,15 @@ namespace CustomGraph
             GuidToNames.Add(to, container.Name);
             GuidToType.Add(to, descriptor.ValueType);
 
-            container.NotifyGuidUpdated(to);
+            _notifyingGuidUpdate = true;
+            try
+            {
+                VariableStorageRoot.NotifyObservers(container.OnUpdateGUID, to, nameof(SetGUID));
+            }
+            finally
+            {
+                _notifyingGuidUpdate = false;
+            }
         }
 
         public void SetName(string guid, string name)

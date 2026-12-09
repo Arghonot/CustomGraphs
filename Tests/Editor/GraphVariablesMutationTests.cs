@@ -117,6 +117,30 @@ namespace GraphHelpers.Tests
             GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after Add(wrapper)");
         }
 
+        [Test]
+        public void AddWrapper_RejectsSharingAcrossStores_AndReleasesOwnershipOnRemoval()
+        {
+            var first = new GraphVariables();
+            var second = GraphVariablesTestUtility.TwoInts();
+            var wrapper = new IntVariable { GUID = "shared", Name = "Shared", Value = 7 };
+            first.Add(wrapper, typeof(int));
+
+            AssertRejected<ArgumentException>(second, () => second.Add(wrapper, typeof(int)), "Add(wrapper owned by another store)");
+            second.CreateCopy(wrapper, "shared");
+            wrapper.setGuid("first-only");
+
+            Assert.That(first.GetContainerInstance("first-only"), Is.SameAs(wrapper));
+            Assert.That(second.GetContainerInstance("shared"), Is.Not.SameAs(wrapper));
+            Assert.That(second.GetFromGUID("shared"), Is.EqualTo(7));
+            Assert.That(second.ContainsGuid("first-only"), Is.False);
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(first, "first store after a rekey through the wrapper");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(second, "independent store after the first store rekeyed");
+
+            first.Remove("first-only");
+            Assert.That(second.Add(wrapper, typeof(int)), Is.EqualTo("first-only"));
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(second, "second store after a wrapper transfer");
+        }
+
         #endregion
 
         #region Remove
