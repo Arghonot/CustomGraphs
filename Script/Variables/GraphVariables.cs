@@ -22,6 +22,19 @@ namespace CustomGraph
     // - Malformed serialized entries (null entries, missing or duplicate GUIDs, incompatible wrappers)
     //   are kept untouched in the serialized lists, left out of the indexes and reported through
     //   IntegrityIssues.
+    // - GUID occupancy is decided by every serialized record, indexed or not: a GUID held by any
+    //   non-null record in any list (including retained duplicates and incompatible wrappers) is never
+    //   accepted as a new or destination GUID.
+    // - Ambiguity policy: when several serialized records share a GUID, the rebuild deterministically
+    //   indexes the first one (lists in type-registry order, then list order). Reads, SetValue and
+    //   SetName act on that indexed record, which keeps resolving to the same wrapper after a rebuild.
+    //   Remove and SetGUID on an ambiguous GUID are rejected without any change, because they would let
+    //   a retained record take over the GUID at the next rebuild. Fix the asset to resolve the ambiguity.
+    // - Removal callbacks: Remove notifies the wrapper's OnRemoveInstance subscribers while the variable
+    //   is still stored and readable. During that notification every mutation of this store is rejected
+    //   with InvalidOperationException (reads stay allowed). A subscriber exception aborts the removal
+    //   and leaves the store unchanged. After the notification the removal is committed and no index
+    //   keeps pointing at the removed wrapper.
     [Serializable]
     public partial class GraphVariables : ISerializationCallbackReceiver, IEnumerable
     {
@@ -68,6 +81,7 @@ namespace CustomGraph
         public event Action<string> OnDataAddedOrRemoved;
 
         [NonSerialized] private List<string> _integrityIssues = new List<string>();
+        [NonSerialized] private int _removalNotificationDepth;
 
         #region Type registry
 
@@ -247,6 +261,7 @@ namespace CustomGraph
         /// <summary>Rebuilds the GUID indexes from the serialized lists.</summary>
         public void RebuildIndexes()
         {
+            RequireMutable(nameof(RebuildIndexes));
             ReinitObjectDictionnary();
         }
 
@@ -440,8 +455,10 @@ namespace CustomGraph
 
         public void Remove(string Guid)
         {
+            RequireMutable(nameof(Remove));
             VariableStorageRoot entry = ResolveEntry(Guid, nameof(Remove));
             StorageDescriptor descriptor = ResolveIndexedDescriptor(Guid, nameof(Remove));
+            RequireUnambiguous(Guid, nameof(Remove));
             IList list = GetList(descriptor);
 
             if (IndexOfReference(list, entry) < 0)
@@ -450,12 +467,21 @@ namespace CustomGraph
             }
 
             // Wrapper subscribers are told before the removal, while the variable is still readable.
-            entry.OnDestroy();
+            // Store mutations are rejected during this notification (see the class contract).
+            _removalNotificationDepth++;
+            try
+            {
+                entry.OnDestroy();
+            }
+            finally
+            {
+                _removalNotificationDepth--;
+            }
 
             int index = IndexOfReference(list, entry);
             if (index < 0)
             {
-                throw new InvalidOperationException($"Remove: variable '{Guid}' was removed from list '{descriptor.ListField.Name}' by an OnRemoveInstance subscriber in {Describe()}.");
+                throw new InvalidOperationException($"Remove: variable '{Guid}' was removed from list '{descriptor.ListField.Name}' by an OnRemoveInstance subscriber in {Describe()}. Rebuild the indexes.");
             }
 
             list.RemoveAt(index);
@@ -463,11 +489,22 @@ namespace CustomGraph
             GuidToNames.Remove(Guid);
             GuidToType.Remove(Guid);
 
+            // A subscriber may have changed the wrapper's GUID field directly: no index may keep
+            // pointing at the removed wrapper under any key.
+            foreach (string staleKey in GuidToStorage.Where(x => ReferenceEquals(x.Value, entry)).Select(x => x.Key).ToList())
+            {
+                GuidToStorage.Remove(staleKey);
+                GuidToNames.Remove(staleKey);
+                GuidToType.Remove(staleKey);
+            }
+
             OnDataAddedOrRemoved?.Invoke(Guid);
         }
 
         public void Flush()
         {
+            RequireMutable(nameof(Flush));
+
             foreach (var descriptor in Descriptors)
             {
                 GetList(descriptor)?.Clear();
@@ -487,6 +524,8 @@ namespace CustomGraph
         // this store under a new GUID, or under optionalGUID when given, and indexes it completely.
         public string CreateCopy(object variableInstanceToCopy, string optionalGUID = "")
         {
+            RequireMutable(nameof(CreateCopy));
+
             if (variableInstanceToCopy == null)
             {
                 throw new ArgumentNullException(nameof(variableInstanceToCopy), $"CreateCopy: no variable to copy into {Describe()}.");
@@ -538,6 +577,7 @@ namespace CustomGraph
 
         public string Add(VariableStorageRoot newVal, Type type)
         {
+            RequireMutable(nameof(Add));
             StorageDescriptor descriptor = RequireDescriptor(type, nameof(Add));
 
             if (newVal == null)
@@ -548,7 +588,7 @@ namespace CustomGraph
             RequireCompatibleWrapper(descriptor, newVal, nameof(Add));
             RequireNewGuid(newVal.GUID, nameof(Add));
 
-            if (GuidToStorage.Values.Any(x => ReferenceEquals(x, newVal)))
+            if (GuidToStorage.Values.Any(x => ReferenceEquals(x, newVal)) || FindRecordLocations(x => ReferenceEquals(x, newVal)).Count > 0)
             {
                 throw new ArgumentException($"Add: this wrapper instance is already stored in {Describe()}.", nameof(newVal));
             }
@@ -562,6 +602,7 @@ namespace CustomGraph
         // An empty guid ("") generates a new GUID.
         public string Add(Type typeToAdd, string Name = "", string guid = "")
         {
+            RequireMutable(nameof(Add));
             StorageDescriptor descriptor = RequireDescriptor(typeToAdd, nameof(Add));
 
             if (guid == null)
@@ -673,6 +714,55 @@ namespace CustomGraph
             {
                 throw new ArgumentException($"{operation}: a variable with GUID '{guid}' already exists in {Describe()}.", nameof(guid));
             }
+
+            // Retained records (duplicates, incompatible wrappers) are not indexed but still own their GUID.
+            List<string> holders = FindRecordLocations(x => string.Equals(x.GUID, guid, StringComparison.Ordinal));
+            if (holders.Count > 0)
+            {
+                throw new ArgumentException($"{operation}: GUID '{guid}' is held by unindexed serialized record(s) {string.Join(", ", holders)} in {Describe()}; it cannot be reused.", nameof(guid));
+            }
+        }
+
+        // Rejects structural operations on a GUID shared by several serialized records (see the
+        // ambiguity policy in the class contract).
+        private void RequireUnambiguous(string guid, string operation)
+        {
+            List<string> holders = FindRecordLocations(x => string.Equals(x.GUID, guid, StringComparison.Ordinal));
+            if (holders.Count > 1)
+            {
+                throw new InvalidOperationException($"{operation}: GUID '{guid}' is ambiguous in {Describe()}: it is held by serialized records {string.Join(", ", holders)}. Nothing was changed; fix the duplicate records in the asset first.");
+            }
+        }
+
+        private void RequireMutable(string operation)
+        {
+            if (_removalNotificationDepth > 0)
+            {
+                throw new InvalidOperationException($"{operation}: {Describe()} is notifying OnRemoveInstance subscribers of a removal; the store cannot be modified until Remove completes.");
+            }
+        }
+
+        // Locations ("Field[index]") of every non-null serialized record matching the predicate, in
+        // type-registry and list order. Indexed and retained records are both included.
+        private List<string> FindRecordLocations(Func<VariableStorageRoot, bool> predicate)
+        {
+            var locations = new List<string>();
+
+            foreach (var descriptor in Descriptors)
+            {
+                IList list = GetList(descriptor);
+                if (list == null) continue;
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is VariableStorageRoot entry && predicate(entry))
+                    {
+                        locations.Add($"{descriptor.ListField.Name}[{i}]");
+                    }
+                }
+            }
+
+            return locations;
         }
 
         private static void RequireAssignableValue(Type valueType, object value, string variable, string operation)
@@ -858,7 +948,11 @@ namespace CustomGraph
                 return true;
             }
 
-            return raw == null && !typeof(T).IsValueType;
+            // A null value is a successful result only for a variable whose declared type is a T.
+            return raw == null
+                && GuidToType.TryGetValue(guid, out Type declaredType)
+                && declaredType != null
+                && typeof(T).IsAssignableFrom(declaredType);
         }
 
         // Strict lookup: never returns another variable. Throws ArgumentNullException for a null
@@ -910,6 +1004,8 @@ namespace CustomGraph
         // ("" generates a GUID). The value is validated before anything is added.
         public string SetWithGUID<T>(string guid, object obj)
         {
+            RequireMutable(nameof(SetWithGUID));
+
             if (guid == null)
             {
                 throw new ArgumentNullException(nameof(guid), $"SetWithGUID: the variable GUID is null in {Describe()}.");
@@ -935,6 +1031,7 @@ namespace CustomGraph
         // The value is validated before anything is added.
         public string Set<T>(string name, object obj)
         {
+            RequireMutable(nameof(Set));
             string guid = GetGUIDFromName(name);
 
             if (guid != null)
@@ -956,6 +1053,7 @@ namespace CustomGraph
         // OnUpdateGUID subscribers are notified, so they observe the new GUID only.
         public void SetGUID(string from, string to)
         {
+            RequireMutable(nameof(SetGUID));
             VariableStorageRoot container = ResolveEntry(from, nameof(SetGUID));
 
             if (to == null)
@@ -967,6 +1065,7 @@ namespace CustomGraph
 
             RequireNewGuid(to, nameof(SetGUID));
             StorageDescriptor descriptor = ResolveIndexedDescriptor(from, nameof(SetGUID));
+            RequireUnambiguous(from, nameof(SetGUID));
 
             container.GUID = to;
 
@@ -983,6 +1082,7 @@ namespace CustomGraph
 
         public void SetName(string guid, string name)
         {
+            RequireMutable(nameof(SetName));
             VariableStorageRoot container = ResolveEntry(guid, nameof(SetName));
 
             container.Name = name;
@@ -991,6 +1091,7 @@ namespace CustomGraph
 
         public void SetValue(string Guid, object value)
         {
+            RequireMutable(nameof(SetValue));
             VariableStorageRoot container = ResolveEntry(Guid, nameof(SetValue));
             StorageDescriptor descriptor = ResolveIndexedDescriptor(Guid, nameof(SetValue));
 

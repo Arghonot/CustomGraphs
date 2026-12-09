@@ -1,0 +1,175 @@
+using System;
+using System.Linq;
+using CustomGraph;
+using NUnit.Framework;
+using UnityEngine;
+using XNode;
+
+namespace GraphHelpers.Tests
+{
+    /// <summary>
+    /// Review finding F3: OnRemoveInstance subscribers run while the variable is still stored; the store
+    /// rejects mutations during that notification, so a completed removal leaves no ghost entry.
+    /// </summary>
+    [TestFixture]
+    [Category(GraphHelpersTestGroups.Mutation)]
+    public class GraphVariablesRemovalCallbackTests
+    {
+        private static void AssertNoIndexReferences(GraphVariables store, VariableStorageRoot removed, string context)
+        {
+            Assert.That(store.GuidToStorage.Values.Any(x => ReferenceEquals(x, removed)), Is.False, context + ": an index still points at the removed wrapper");
+            Assert.That(store.Ints.Any(x => ReferenceEquals(x, removed)), Is.False, context + ": the removed wrapper is still listed");
+        }
+
+        // The review reproduction: the subscriber rekeys the entry being removed from a to b.
+        [Test]
+        public void Remove_WhenASubscriberRekeysTheRemovedEntry_TheRekeyIsRejected_AndNoGhostRemains()
+        {
+            var store = new GraphVariables();
+            store.Add(typeof(int), "A", "a");
+            store.Add(typeof(int), "Other", "other");
+            store.SetValue("a", 7);
+            var wrapper = store.GetContainerInstance("a");
+            Exception nested = null;
+            wrapper.OnRemoveInstance += () =>
+            {
+                try { store.SetGUID("a", "b"); }
+                catch (Exception e) { nested = e; }
+            };
+
+            store.Remove("a");
+
+            Assert.That(nested, Is.InstanceOf<InvalidOperationException>(), "the nested rekey must be rejected");
+            StringAssert.Contains("OnRemoveInstance", nested.Message);
+            Assert.That(store.ContainsGuid("a"), Is.False);
+            Assert.That(store.ContainsGuid("b"), Is.False);
+            Assert.That(store.TryGetFromGUID("b", out _), Is.False, "GetFromGUID(b) must not read the removed value");
+            Assert.That(wrapper.GUID, Is.EqualTo("a"));
+            AssertNoIndexReferences(store, wrapper, "after Remove");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after Remove with a rekeying subscriber");
+            Assert.That(store.GetFromGUID("other"), Is.EqualTo(0));
+        }
+
+        [Test]
+        public void Remove_WhenANestedMutationEscapesTheSubscriber_IsAbortedWithoutChanges()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            store.GetContainerInstance("a").OnRemoveInstance += () => store.SetGUID("a", "c");
+            var snapshot = StoreSnapshot.Capture(store);
+
+            Assert.Throws<InvalidOperationException>(() => store.Remove("a"));
+
+            snapshot.AssertUnchanged(store, "after an aborted Remove");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after an aborted Remove");
+
+            // The guard is released: the store accepts mutations again.
+            store.SetGUID("b", "c");
+            Assert.That(store.GetFromGUID("c"), Is.EqualTo(2));
+        }
+
+        [Test]
+        public void Remove_RejectsEveryMutationDuringTheNotification_ButAllowsReads()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var removed = store.GetContainerInstance("a");
+            var other = store.GetContainerInstance("b");
+            var rejected = new System.Collections.Generic.List<string>();
+            object readDuringCallback = null;
+
+            removed.OnRemoveInstance += () =>
+            {
+                readDuringCallback = store.GetFromGUID("a");
+                void Expect(string name, Action action)
+                {
+                    try { action(); }
+                    catch (InvalidOperationException) { rejected.Add(name); }
+                }
+                Expect("Add(type)", () => store.Add(typeof(int), "C", "c"));
+                Expect("Add(wrapper)", () => store.Add(new IntVariable { GUID = "d" }, typeof(int)));
+                Expect("CreateCopy", () => store.CreateCopy(other, "e"));
+                Expect("Remove(other)", () => store.Remove("b"));
+                Expect("Remove(self)", () => store.Remove("a"));
+                Expect("SetGUID", () => store.SetGUID("b", "f"));
+                Expect("SetName", () => store.SetName("b", "Renamed"));
+                Expect("SetValue", () => store.SetValue("b", 99));
+                Expect("Set", () => store.Set<int>("B", 98));
+                Expect("SetWithGUID", () => store.SetWithGUID<int>("g", 97));
+                Expect("Flush", () => store.Flush());
+                Expect("RebuildIndexes", () => store.RebuildIndexes());
+            };
+
+            store.Remove("a");
+
+            Assert.That(rejected, Is.EqualTo(new[] { "Add(type)", "Add(wrapper)", "CreateCopy", "Remove(other)", "Remove(self)", "SetGUID", "SetName", "SetValue", "Set", "SetWithGUID", "Flush", "RebuildIndexes" }));
+            Assert.That(readDuringCallback, Is.EqualTo(1));
+            Assert.That(store.getAllGuids(), Is.EqualTo(new[] { "b" }));
+            Assert.That(other.Name, Is.EqualTo("B"));
+            Assert.That(store.GetFromGUID("b"), Is.EqualTo(2));
+            AssertNoIndexReferences(store, removed, "after Remove");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after Remove with rejected nested mutations");
+        }
+
+        // Bypassing the store (wrapper.setGuid) cannot leave an index pointing at the removed wrapper.
+        [Test]
+        public void Remove_WhenASubscriberChangesTheWrapperGuidDirectly_LeavesNoIndexEntry()
+        {
+            var store = GraphVariablesTestUtility.TwoInts();
+            var removed = store.GetContainerInstance("a");
+            removed.OnRemoveInstance += () => removed.setGuid("rekeyed-directly");
+
+            store.Remove("a");
+
+            Assert.That(store.ContainsGuid("a"), Is.False);
+            Assert.That(store.ContainsGuid("rekeyed-directly"), Is.False);
+            AssertNoIndexReferences(store, removed, "after Remove");
+            GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after Remove with a direct wrapper rekey");
+        }
+
+        // The production subscriber: a BlackBoardVariable node bound to the removed variable.
+        [Test]
+        public void Remove_OfAVariableBoundToABlackboardNode_UnsubscribesTheNode_AndKeepsTheStoreConsistent()
+        {
+            var graph = ScriptableObject.CreateInstance<IntGraph>();
+            try
+            {
+                graph.CreateBlackboard();
+                graph.blackboard.InitializeBlackboard();
+                var store = graph.originalStorage;
+                store.Add(typeof(int), "A", "a");
+                store.Add(typeof(int), "B", "b");
+                store.SetValue("b", 5);
+
+                var node = (BlackBoardVariable)graph.AddNode(typeof(BlackBoardVariable));
+                node.SetVariable("B", "b", 1);
+                var wrapper = store.GetContainerInstance("b");
+                Assert.That(wrapper.OnRemoveInstance, Is.Not.Null, "precondition: the node subscribes to the bound wrapper");
+                Assert.That(wrapper.OnRemoveInstance.GetInvocationList().Any(x => ReferenceEquals(x.Target, node)), Is.True);
+
+                Exception nested = null;
+                wrapper.OnRemoveInstance += () =>
+                {
+                    try { store.SetGUID("b", "c"); }
+                    catch (Exception e) { nested = e; }
+                };
+
+                store.Remove("b");
+
+                Assert.That(nested, Is.InstanceOf<InvalidOperationException>());
+                Assert.That(wrapper.OnRemoveInstance.GetInvocationList().Any(x => ReferenceEquals(x.Target, node)), Is.False, "the node unsubscribed while the variable was readable");
+                Assert.That(wrapper.OnUpdateGUID == null || wrapper.OnUpdateGUID.GetInvocationList().All(x => !ReferenceEquals(x.Target, node)), Is.True);
+                Assert.That(store.ContainsGuid("b"), Is.False);
+                Assert.That(store.ContainsGuid("c"), Is.False);
+                AssertNoIndexReferences(store, wrapper, "after removing a bound variable");
+                GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "after removing a bound variable");
+            }
+            finally
+            {
+                foreach (Node node in graph.nodes.ToList())
+                {
+                    if (node != null) UnityEngine.Object.DestroyImmediate(node);
+                }
+                UnityEngine.Object.DestroyImmediate(graph);
+            }
+        }
+    }
+}

@@ -44,18 +44,27 @@ namespace GraphHelpers.Tests
                 return;
             }
 
-            EditorGUILayout.HelpBox(
-                $"[{_report.Group}] {(_report.Succeeded ? "PASSED" : "FAILED")}: {_report.Results.Count} tests, {_report.Passed} passed, {_report.Failed} failed, {_report.Skipped} skipped, {_report.Inconclusive} inconclusive.",
-                _report.Succeeded ? MessageType.Info : MessageType.Error);
+            // Same success criterion and summary as the batch entry point.
+            bool succeeded = _report.Succeeded;
+            string reasons = succeeded ? "" : "\n" + string.Join("\n", _report.FailureReasons);
+            EditorGUILayout.HelpBox(_report.Summary + reasons, succeeded ? MessageType.Info : MessageType.Error);
 
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
+            foreach (var error in _report.RunnerErrors)
+            {
+                EditorGUILayout.HelpBox("Runner error: " + error, MessageType.Error);
+            }
+            foreach (var missing in _report.MissingCases)
+            {
+                EditorGUILayout.HelpBox("Missing: " + missing, MessageType.Error);
+            }
             foreach (var result in _report.Results)
             {
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     var previous = GUI.color;
-                    GUI.color = ColorFor(result.Status);
-                    GUILayout.Label(result.Status.ToString(), GUILayout.Width(90));
+                    GUI.color = result.Accepted ? ColorFor(result.Status) : ColorFor(TestStatus.Failed);
+                    GUILayout.Label(result.Status + (result.Optional ? " (opt)" : ""), GUILayout.Width(110));
                     GUI.color = previous;
                     GUILayout.Label($"{result.Duration * 1000.0:F1} ms", GUILayout.Width(80));
                     EditorGUILayout.SelectableLabel(result.FullName, GUILayout.Height(EditorGUIUtility.singleLineHeight));
@@ -66,7 +75,7 @@ namespace GraphHelpers.Tests
                     string details = result.Status == TestStatus.Failed && !string.IsNullOrEmpty(result.StackTrace)
                         ? result.Message.Trim() + "\n" + result.StackTrace.Trim()
                         : result.Message.Trim();
-                    EditorGUILayout.HelpBox(details, result.Status == TestStatus.Failed ? MessageType.Error : MessageType.Warning);
+                    EditorGUILayout.HelpBox(details, result.Accepted ? MessageType.Warning : MessageType.Error);
                 }
             }
             EditorGUILayout.EndScrollView();
@@ -77,7 +86,8 @@ namespace GraphHelpers.Tests
             try
             {
                 _report = GraphHelpersValidation.Run(group);
-                Debug.Log(_report.Format());
+                if (_report.Succeeded) Debug.Log(_report.Format());
+                else Debug.LogError(_report.Format());
             }
             finally
             {

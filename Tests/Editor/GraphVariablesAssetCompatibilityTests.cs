@@ -162,10 +162,19 @@ namespace GraphHelpers.Tests
                 .ToList();
         }
 
-        private static IntGraph SaveAndReload(IntGraph graph, string path)
+        // Unique per test run: disposable graphs never share an asset name or path with another asset.
+        private string UniquePath(string name)
+        {
+            return $"{_folder}/{Path.GetFileName(_folder)}_{name}.asset";
+        }
+
+        // Saves only the disposable graph (scoped save): unrelated dirty assets are neither written nor
+        // passed to save processors such as graph shader generation hooks.
+        internal static IntGraph SaveAndReload(IntGraph graph, string path)
         {
             AssetDatabase.CreateAsset(graph, path);
-            AssetDatabase.SaveAssets();
+            EditorUtility.SetDirty(graph);
+            AssetDatabase.SaveAssetIfDirty(graph);
             Resources.UnloadAsset(graph);
             AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
 
@@ -193,7 +202,7 @@ namespace GraphHelpers.Tests
             var graph = ScriptableObject.CreateInstance<IntGraph>();
             GraphVariablesTestUtility.PopulateAllTypes(graph.originalStorage, objects);
             string storeGuid = graph.originalStorage.GUID;
-            string path = _folder + "/AllTypes.asset";
+            string path = UniquePath("AllTypes");
 
             var reloaded = SaveAndReload(graph, path);
             var store = reloaded.originalStorage;
@@ -222,7 +231,10 @@ namespace GraphHelpers.Tests
             GraphVariablesTestUtility.AssertConsistentAndRebuildable(store, "all-types fixture after reload");
         }
 
+        private const string NeedsProjectGraphs = "Needs GraphBase assets in the host project; skipped in a project without graphs.";
+
         [Test]
+        [GraphHelpersOptional(NeedsProjectGraphs)]
         public void ProjectGraphAssets_DeserializeAsTheirSerializedText()
         {
             var paths = ProjectGraphPaths();
@@ -254,6 +266,7 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        [GraphHelpersOptional(NeedsProjectGraphs)]
         public void ProjectGraphAssets_NodeConnectionsAndVariableBindingsResolve()
         {
             var paths = ProjectGraphPaths();
@@ -308,6 +321,7 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        [GraphHelpersOptional(NeedsProjectGraphs)]
         public void ProjectGraphStores_SurviveSaveAndReload_WithTheirGuidsNamesAndValues()
         {
             var paths = ProjectGraphPaths();
@@ -322,7 +336,7 @@ namespace GraphHelpers.Tests
                 var holder = ScriptableObject.CreateInstance<IntGraph>();
                 holder.originalStorage = source.CreateDeepCopy();
                 holder.originalStorage.GUID = source.GUID;
-                string copyPath = $"{_folder}/Store_{i}.asset";
+                string copyPath = UniquePath("Store_" + i);
 
                 var reloaded = SaveAndReload(holder, copyPath).originalStorage;
 
@@ -340,6 +354,65 @@ namespace GraphHelpers.Tests
                 }
                 GraphVariablesTestUtility.AssertConsistentAndRebuildable(reloaded, path + " after save and reload");
             }
+        }
+
+        // Review finding F2: the compatibility save path must not persist an unrelated dirty asset.
+        [Test]
+        public void FixtureSaves_LeaveAnUnrelatedDirtyAssetDirty_AndItsFileUnchanged()
+        {
+            var unrelated = ScriptableObject.CreateInstance<IntGraph>();
+            unrelated.originalStorage.Add(typeof(int), "Unrelated", "unrelated-int");
+            unrelated.originalStorage.SetValue("unrelated-int", 1);
+            string unrelatedPath = UniquePath("UnrelatedSaved");
+            AssetDatabase.CreateAsset(unrelated, unrelatedPath);
+            AssetDatabase.SaveAssetIfDirty(unrelated);
+            byte[] savedBytes = File.ReadAllBytes(unrelatedPath);
+
+            // An in-progress, unsaved edit of the unrelated asset.
+            unrelated.originalStorage.SetValue("unrelated-int", 2);
+            EditorUtility.SetDirty(unrelated);
+            Assert.That(EditorUtility.IsDirty(unrelated), Is.True, "precondition: the unrelated asset is dirty");
+
+            // The compatibility validation save path.
+            var fixture = ScriptableObject.CreateInstance<IntGraph>();
+            GraphVariablesTestUtility.PopulateAllTypes(fixture.originalStorage, null);
+            var reloaded = SaveAndReload(fixture, UniquePath("ScopedSave"));
+            Assert.That(reloaded.originalStorage.Count(), Is.EqualTo(12));
+
+            Assert.That(EditorUtility.IsDirty(unrelated), Is.True, "the unrelated asset must stay dirty");
+            Assert.That(File.ReadAllBytes(unrelatedPath), Is.EqualTo(savedBytes), "the unrelated asset file must not be rewritten");
+            Assert.That(unrelated.originalStorage.GetFromGUID("unrelated-int"), Is.EqualTo(2), "the unsaved edit stays in memory");
+        }
+
+        // Malformed serialized input on disk: duplicate and incompatible records survive a save and a
+        // reimport unchanged, keep the resolution policy and are reported.
+        [Test]
+        public void MalformedRecords_SurviveAssetSaveAndReimport_AndKeepTheResolutionPolicy()
+        {
+            var graph = ScriptableObject.CreateInstance<IntGraph>();
+            var store = graph.originalStorage;
+            store.Ints.Add(new IntVariable { GUID = "dup", Name = "First", Value = 1 });
+            store.Ints.Add(new IntVariable { GUID = "dup", Name = "Second", Value = 2 });
+            store.Ints.Add(new IntVariable { GUID = "", Name = "NoGuid", Value = 3 });
+            store.Ints.Add(new IntVariable { GUID = "ok", Name = "Ok", Value = 4 });
+            store.RebuildIndexes();
+            string path = UniquePath("Malformed");
+
+            var reloaded = SaveAndReload(graph, path).originalStorage;
+
+            var text = ReadSerializedStore(File.ReadAllText(path), "originalStorage");
+            Assert.That(text.Lists["Ints"].Select(x => x.Key), Is.EqualTo(new[] { "dup", "dup", "", "ok" }), "serialized identities are preserved");
+            Assert.That(reloaded.Ints.Select(x => x.Value), Is.EqualTo(new[] { 1, 2, 3, 4 }));
+            Assert.That(reloaded.GetFromGUID("dup"), Is.EqualTo(1));
+            Assert.That(reloaded.GetFromGUID("ok"), Is.EqualTo(4));
+            Assert.That(reloaded.IntegrityIssues.Count, Is.EqualTo(2), string.Join("\n", reloaded.IntegrityIssues));
+            Assert.That(reloaded.IntegrityIssues.Any(x => x.Contains("Ints[1]") && x.Contains("dup")), Is.True);
+            Assert.That(reloaded.IntegrityIssues.Any(x => x.Contains("Ints[2]") && x.Contains("NoGuid")), Is.True);
+
+            Assert.Throws<InvalidOperationException>(() => reloaded.Remove("dup"));
+            Assert.Throws<ArgumentException>(() => reloaded.Add(typeof(int), "Again", "dup"));
+            Assert.That(reloaded.Ints.Count, Is.EqualTo(4));
+            GraphVariablesDuplicateGuidTests.AssertSameResolutionAfterRebuild(reloaded, "reloaded malformed asset");
         }
     }
 }
