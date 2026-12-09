@@ -26,10 +26,9 @@ namespace CustomGraph
     //   non-null record in any list (including retained duplicates and incompatible wrappers) is never
     //   accepted as a new or destination GUID.
     // - Ambiguity policy: when several serialized records share a GUID, the rebuild deterministically
-    //   indexes the first one (lists in type-registry order, then list order). Reads, SetValue and
-    //   SetName act on that indexed record, which keeps resolving to the same wrapper after a rebuild.
-    //   Remove and SetGUID on an ambiguous GUID are rejected without any change, because they would let
-    //   a retained record take over the GUID at the next rebuild. Fix the asset to resolve the ambiguity.
+    //   indexes the first one (lists in type-registry order, then list order). Reads resolve to that
+    //   record. GUID-based mutations are rejected without changing either record. Fix the duplicate
+    //   serialized records in the asset before editing them by GUID.
     // - Removal callbacks: Remove notifies the wrapper's OnRemoveInstance subscribers while the variable
     //   is still stored and readable. During that notification every mutation of this store is rejected
     //   with InvalidOperationException (reads stay allowed). A subscriber exception aborts the removal
@@ -723,7 +722,7 @@ namespace CustomGraph
             }
         }
 
-        // Rejects structural operations on a GUID shared by several serialized records (see the
+        // Rejects mutations of a GUID shared by several serialized records (see the
         // ambiguity policy in the class contract).
         private void RequireUnambiguous(string guid, string operation)
         {
@@ -1084,6 +1083,7 @@ namespace CustomGraph
         {
             RequireMutable(nameof(SetName));
             VariableStorageRoot container = ResolveEntry(guid, nameof(SetName));
+            RequireUnambiguous(guid, nameof(SetName));
 
             container.Name = name;
             GuidToNames[guid] = name;
@@ -1094,6 +1094,7 @@ namespace CustomGraph
             RequireMutable(nameof(SetValue));
             VariableStorageRoot container = ResolveEntry(Guid, nameof(SetValue));
             StorageDescriptor descriptor = ResolveIndexedDescriptor(Guid, nameof(SetValue));
+            RequireUnambiguous(Guid, nameof(SetValue));
 
             RequireAssignableValue(descriptor.ValueType, value, Guid, nameof(SetValue));
             container.SetValue(value);

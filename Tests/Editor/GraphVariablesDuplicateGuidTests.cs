@@ -134,18 +134,32 @@ namespace GraphHelpers.Tests
         }
 
         [Test]
+        public void NameAndValueWrites_OnAnAmbiguousGuid_AreRejectedWithoutMutation()
+        {
+            var store = DuplicateStore();
+
+            AssertRejected<InvalidOperationException>(store, () => store.SetValue("dup", 5), "SetValue(dup)");
+            AssertRejected<InvalidOperationException>(store, () => store.SetWithGUID<int>("dup", 5), "SetWithGUID(dup)");
+            AssertRejected<InvalidOperationException>(store, () => store.SetName("dup", "Renamed"), "SetName(dup)");
+            AssertSameResolutionAfterRebuild(store, "rejected writes to dup");
+            Assert.That(_first.Name, Is.EqualTo("First"));
+            Assert.That(_first.Value, Is.EqualTo(1));
+            Assert.That(_second.Name, Is.EqualTo("Second"));
+            Assert.That(_second.Value, Is.EqualTo(2));
+        }
+
+        [Test]
         public void SuccessfulMutations_OnAMalformedStore_ResolveTheSameWrappersAfterRebuild()
         {
             var store = DuplicateStore();
 
-            store.SetValue("dup", 5);
-            AssertSameResolutionAfterRebuild(store, "SetValue(dup)");
-            Assert.That(_first.Value, Is.EqualTo(5));
-            Assert.That(_second.Value, Is.EqualTo(2), "the retained record is untouched");
+            store.SetValue("flag", false);
+            AssertSameResolutionAfterRebuild(store, "SetValue(flag)");
+            Assert.That(_flag.Value, Is.False);
 
-            store.SetName("dup", "Renamed");
-            AssertSameResolutionAfterRebuild(store, "SetName(dup)");
-            Assert.That(_second.Name, Is.EqualTo("Second"));
+            store.SetName("flag", "Renamed");
+            AssertSameResolutionAfterRebuild(store, "SetName(flag)");
+            Assert.That(_flag.Name, Is.EqualTo("Renamed"));
 
             string added = store.Add(typeof(int), "New", "new");
             AssertSameResolutionAfterRebuild(store, "Add(new)");
@@ -155,7 +169,7 @@ namespace GraphHelpers.Tests
 
             store.CreateCopy(_first, "copy");
             AssertSameResolutionAfterRebuild(store, "CreateCopy(first, copy)");
-            Assert.That(store.GetFromGUID("copy"), Is.EqualTo(5));
+            Assert.That(store.GetFromGUID("copy"), Is.EqualTo(1));
 
             store.Remove(added);
             AssertSameResolutionAfterRebuild(store, "Remove(new)");
